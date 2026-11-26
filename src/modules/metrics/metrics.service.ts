@@ -31,6 +31,7 @@ export interface GlobalMetrics {
     currentPositionsValueUsdc: number;
     unrealizedPnlUsdc: number;
     realizedPnlUsdc: number;
+    peakRealizedPnlUsdc: number;
     totalSettledPayoutUsdc: number;
     availableCashUsdc: number;
     totalPortfolioValueUsdc: number;
@@ -231,6 +232,23 @@ export class MetricsService {
         );
         const totalInvestedUsdc = Number(positionStats.totalInvested || 0);
         const realizedPnlUsdc = Number(closedStats.totalRealizedPnl || 0);
+        const storedPeak =
+            typeof configDoc?.peakRealizedPnlUsdc === "number" &&
+            Number.isFinite(configDoc.peakRealizedPnlUsdc)
+                ? configDoc.peakRealizedPnlUsdc
+                : undefined;
+        const peakRealizedPnlUsdc = Math.max(0, storedPeak ?? 0, realizedPnlUsdc);
+        if (
+            (storedPeak === undefined || peakRealizedPnlUsdc > storedPeak) &&
+            typeof this.configModel?.updateOne === "function"
+        ) {
+            await this.configModel
+                .updateOne({ key: "singleton" }, { $max: { peakRealizedPnlUsdc } })
+                .exec()
+                .catch((err: unknown) => {
+                    console.warn("[MetricsService] Échec mise à jour peakRealizedPnlUsdc:", err);
+                });
+        }
         const availableCashUsdc = Math.max(
             0,
             initialCapitalUsdc - totalInvestedUsdc + realizedPnlUsdc
@@ -249,6 +267,7 @@ export class MetricsService {
             currentPositionsValueUsdc,
             unrealizedPnlUsdc: Number(positionStats.totalUnrealizedPnl || 0),
             realizedPnlUsdc,
+            peakRealizedPnlUsdc,
             totalSettledPayoutUsdc: Number(closedStats.totalSettledPayout || 0),
             availableCashUsdc,
             totalPortfolioValueUsdc,

@@ -157,10 +157,17 @@ export class PositionsService implements OnModuleInit {
         conditionId: string,
         dto: ClosePositionInput
     ): Promise<OpenPosition | null> {
-        const existing = await this.positionModel.findOne({
+        const lookupFilter: Record<string, unknown> = {
             conditionId,
             status: { $ne: "CLOSED" },
-        });
+        };
+        if (dto.positionId) {
+            lookupFilter.positionId = dto.positionId;
+        } else if (dto.assetAddress) {
+            lookupFilter.assetAddress = dto.assetAddress.toLowerCase();
+        }
+
+        const existing = await this.positionModel.findOne(lookupFilter);
 
         if (!existing) {
             return null;
@@ -319,19 +326,59 @@ export class PositionsService implements OnModuleInit {
     }
 
     async recordPositionRedeemed(conditionId: string, txHash: string): Promise<OpenPosition> {
-        const updated = await this.positionModel
-            .findOneAndUpdate(
-                { conditionId, status: "CLOSED" },
+        const now = Date.now();
+        let updated: Record<string, unknown> | null = null;
+
+        if (typeof this.positionModel.updateMany === "function") {
+            const updateRes = await this.positionModel.updateMany(
+                {
+                    conditionId,
+                    status: "CLOSED",
+                    closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
+                    settledPayoutUsdc: { $gt: 0 },
+                    $or: [
+                        { settleTxHash: { $exists: false } },
+                        { settleTxHash: "" },
+                        { settleTxHash: null },
+                    ],
+                },
                 {
                     $set: {
                         settleTxHash: txHash,
-                        updatedAt: Date.now(),
+                        updatedAt: now,
                     },
-                },
-                { returnDocument: "after" }
-            )
-            .lean()
-            .exec();
+                }
+            );
+
+            if (
+                (updateRes?.modifiedCount ?? 0) > 0 &&
+                typeof this.positionModel.findOne === "function"
+            ) {
+                const doc = await this.positionModel
+                    .findOne({ conditionId, status: "CLOSED", settleTxHash: txHash })
+                    .sort({ closedAt: -1, updatedAt: -1 })
+                    .lean()
+                    .exec();
+                updated = (doc as unknown as Record<string, unknown> | null) ?? null;
+            }
+        }
+
+        if (!updated && typeof this.positionModel.findOneAndUpdate === "function") {
+            const doc = await this.positionModel
+                .findOneAndUpdate(
+                    { conditionId, status: "CLOSED" },
+                    {
+                        $set: {
+                            settleTxHash: txHash,
+                            updatedAt: now,
+                        },
+                    },
+                    { returnDocument: "after" }
+                )
+                .lean()
+                .exec();
+            updated = (doc as unknown as Record<string, unknown> | null) ?? null;
+        }
 
         if (!updated) {
             throw new NotFoundException(
@@ -342,6 +389,7 @@ export class PositionsService implements OnModuleInit {
         const mapped = this.mapToPosition(updated);
         this.eventsGateway.broadcast("position:redeemed", {
             conditionId,
+            positionId: mapped.id,
             txHash,
             settledPayoutUsdc: mapped.settledPayoutUsdc,
         });

@@ -56,6 +56,9 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
 
     @Prop({ required: false })
     discordWebhookUrl?: string;
+
+    @Prop({ required: false })
+    peakRealizedPnlUsdc?: number;
 }
 
 export const ConfigSchema = SchemaFactory.createForClass(ConfigModel);

@@ -335,3 +335,93 @@ Deno.test("position-stats.util - harmonise les règles W/L/CANCELLED pour RESOLV
     assertEquals(CLOSED_LOSS_MATCH.closeReason, { $nin: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] });
     assertEquals(CLOSED_CANCELLED_MATCH.closeReason, "RESOLVED_CANCELLED");
 });
+
+Deno.test("MetricsService - getMetrics garantit l'invariance du CASH sur RESOLVED_LOSS et maintient peakRealizedPnlUsdc", async () => {
+    let openInvested = 100.0;
+    let closedRealizedPnl = 200.0;
+    let storedPeak: number | undefined;
+    let persistedPeakUpdates = 0;
+
+    const mockTradeModel = {
+        aggregate: () => Promise.resolve([{ totalVolume: 500, totalTrades: 10 }]),
+        countDocuments: () => ({ exec: () => Promise.resolve(0) }),
+    };
+
+    const mockPositionModel = {
+        aggregate: (pipeline: Array<{ $match?: { status?: unknown } }>) => {
+            const matchStatus = pipeline[0]?.$match?.status;
+            if (matchStatus === "CLOSED") {
+                return Promise.resolve([
+                    {
+                        totalRealizedPnl: closedRealizedPnl,
+                        totalSettledPayout: 400,
+                        count: 8,
+                    },
+                ]);
+            }
+            return Promise.resolve([
+                {
+                    totalInvested: openInvested,
+                    totalCurrentValue: openInvested,
+                    totalUnrealizedPnl: 0,
+                    count: 2,
+                },
+            ]);
+        },
+    };
+
+    const mockTargetModel = {
+        countDocuments: () => ({ exec: () => Promise.resolve(2) }),
+    };
+
+    const mockConfigModel = {
+        findOne: () => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve({
+                        simulatedBalanceUsdc: 150.0,
+                        ...(storedPeak !== undefined ? { peakRealizedPnlUsdc: storedPeak } : {}),
+                    }),
+            }),
+        }),
+        updateOne: (_filter: unknown, update: { $max?: { peakRealizedPnlUsdc?: number } }) => {
+            persistedPeakUpdates++;
+            if (typeof update.$max?.peakRealizedPnlUsdc === "number") {
+                storedPeak = Math.max(storedPeak ?? 0, update.$max.peakRealizedPnlUsdc);
+            }
+            return { exec: () => Promise.resolve({ modifiedCount: 1 }) };
+        },
+    };
+
+    const service = new MetricsService(
+        mockTradeModel as unknown as Model<TradeDocument>,
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        mockConfigModel as unknown as Model<ConfigDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway
+    );
+
+    // 1. Initialisation paresseuse Option A : peakRealizedPnlUsdc s'aligne sur 200$
+    const beforeLoss = await service.getMetrics();
+    assertEquals(beforeLoss.availableCashUsdc, 250.0); // 150 - 100 + 200
+    assertEquals(beforeLoss.peakRealizedPnlUsdc, 200.0);
+    assertEquals(storedPeak, 200.0);
+    assertEquals(persistedPeakUpdates, 1);
+
+    // 2. Clôture d'une position de 25$ en RESOLVED_LOSS (payout=0, PnL=-25) :
+    // openInvested : 100 -> 75 ; realizedPnl : 200 -> 175
+    openInvested = 75.0;
+    closedRealizedPnl = 175.0;
+    const afterLoss = await service.getMetrics();
+    // CASH strictement invariant (250$), peakRealizedPnlUsdc reste verrouillé à 200$ !
+    assertEquals(afterLoss.availableCashUsdc, 250.0);
+    assertEquals(afterLoss.peakRealizedPnlUsdc, 200.0);
+    assertEquals(persistedPeakUpdates, 1);
+
+    // 3. Nouveau pic de gains (+240$) : peakRealizedPnlUsdc monte à 240$
+    closedRealizedPnl = 240.0;
+    const afterNewHigh = await service.getMetrics();
+    assertEquals(afterNewHigh.peakRealizedPnlUsdc, 240.0);
+    assertEquals(storedPeak, 240.0);
+    assertEquals(persistedPeakUpdates, 2);
+});

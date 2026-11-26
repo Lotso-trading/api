@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
+import { ConfigModel, ConfigSchema } from "../../database/schemas/config.schema.ts";
 import { TargetModel, TargetSchema } from "../../database/schemas/target.schema.ts";
 import { TradeModel, TradeSchema } from "../../database/schemas/trade.schema.ts";
 import { PositionsModule } from "../positions/positions.module.ts";
@@ -11,6 +12,7 @@ import { TradesService } from "./trades.service.ts";
         MongooseModule.forFeature([
             { name: TradeModel.name, schema: TradeSchema },
             { name: TargetModel.name, schema: TargetSchema },
+            { name: ConfigModel.name, schema: ConfigSchema },
         ]),
         PositionsModule,
     ],

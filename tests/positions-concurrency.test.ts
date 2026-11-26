@@ -645,3 +645,129 @@ Deno.test("PositionsService - resolveMarketMetadata privilégie l'heure exacte G
         globalThis.fetch = originalFetch;
     }
 });
+
+Deno.test("PositionsService - closePosition cible la position exacte via positionId sur doublon conditionId", async () => {
+    let capturedLookupFilter: Record<string, unknown> = {};
+    const targetDoc = {
+        _id: "mongo_doc_2",
+        positionId: "pos_exact_2",
+        conditionId: "0xshared_cond",
+        assetAddress: "999888777",
+        marketSlug: "cs2-match",
+        marketQuestion: "Match?",
+        outcomeLabel: "Wildcard",
+        status: "OPEN",
+        totalShares: 37.95,
+        avgEntryPrice: 0.62,
+        totalInvestedUsdc: 23.56,
+        currentMarketPrice: 0.62,
+        currentMarketValueUsdc: 23.56,
+        unrealizedPnlUsdc: 0,
+        unrealizedPnlPercent: 0,
+        targetAddress: "0x2222222222222222222222222222222222222222",
+        openedAt: 1730000000000,
+        updatedAt: 1730000000000,
+    };
+
+    const mockPositionModel = {
+        findOne: (filter: Record<string, unknown>) => {
+            capturedLookupFilter = filter;
+            return Promise.resolve(filter.positionId === "pos_exact_2" ? targetDoc : null);
+        },
+        findOneAndUpdate: (_filter: unknown, update: { $set: Record<string, unknown> }) =>
+            Promise.resolve({
+                ...targetDoc,
+                ...update.$set,
+                toObject: () => ({ ...targetDoc, ...update.$set }),
+            }),
+    };
+
+    const mockTargetModel = {
+        findOne: () => ({ lean: () => ({ exec: () => Promise.resolve({ alias: "RN1" }) }) }),
+        updateOne: () => Promise.resolve({ modifiedCount: 1 }),
+    };
+
+    const service = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway,
+        { sendClosedPositionAlert: () => Promise.resolve() } as unknown as DiscordNotifierService
+    );
+
+    const closed = await service.closePosition("0xshared_cond", {
+        positionId: "pos_exact_2",
+        closeReason: "RESOLVED_WIN",
+        settledPayoutUsdc: 37.95,
+    });
+
+    assertEquals(capturedLookupFilter.positionId, "pos_exact_2");
+    assertEquals(closed?.id, "pos_exact_2");
+    assertEquals(closed?.settledPayoutUsdc, 37.95);
+    assertEquals(closed?.realizedPnlUsdc, 14.39);
+});
+
+Deno.test("PositionsService - recordPositionRedeemed marque toutes les positions non réclamées du même conditionId via updateMany", async () => {
+    let updateManyFilter: Record<string, unknown> | null = null;
+    let updateManySet: Record<string, unknown> | null = null;
+
+    const mockPositionModel = {
+        updateMany: (
+            filter: Record<string, unknown>,
+            update: { $set: Record<string, unknown> }
+        ) => {
+            updateManyFilter = filter;
+            updateManySet = update.$set;
+            return Promise.resolve({ modifiedCount: 2 });
+        },
+        findOne: () => ({
+            sort: () => ({
+                lean: () => ({
+                    exec: () =>
+                        Promise.resolve({
+                            positionId: "pos_dup_2",
+                            conditionId: "0xdup_redeem",
+                            assetAddress: "123456",
+                            marketSlug: "slug",
+                            marketQuestion: "Q?",
+                            outcomeLabel: "Yes",
+                            status: "CLOSED",
+                            closeReason: "RESOLVED_WIN",
+                            settledPayoutUsdc: 32.86,
+                            settleTxHash: "sim_tx_multi_1",
+                            totalShares: 32.86,
+                            avgEntryPrice: 0.38,
+                            totalInvestedUsdc: 12.52,
+                            currentMarketPrice: 1.0,
+                            currentMarketValueUsdc: 32.86,
+                            unrealizedPnlUsdc: 0,
+                            unrealizedPnlPercent: 0,
+                            targetAddress: "0x2222222222222222222222222222222222222222",
+                            openedAt: 1730000000000,
+                            updatedAt: 1730000000000,
+                        }),
+                }),
+            }),
+        }),
+    };
+
+    const service = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        {} as unknown as Model<TargetDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway,
+        {} as unknown as DiscordNotifierService
+    );
+
+    const redeemed = await service.recordPositionRedeemed("0xdup_redeem", "sim_tx_multi_1");
+
+    assertEquals(updateManyFilter !== null, true);
+    assertEquals(
+        (updateManyFilter as unknown as Record<string, unknown>).conditionId,
+        "0xdup_redeem"
+    );
+    assertEquals(
+        (updateManySet as unknown as Record<string, unknown>).settleTxHash,
+        "sim_tx_multi_1"
+    );
+    assertEquals(redeemed.id, "pos_dup_2");
+    assertEquals(redeemed.settleTxHash, "sim_tx_multi_1");
+});

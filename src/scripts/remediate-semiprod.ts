@@ -66,6 +66,10 @@ interface RawPositionDoc {
     outcomeLabel: string;
     endDate?: string;
     status: "OPEN" | "CLOSED";
+    closeReason?: string;
+    settledPayoutUsdc?: number;
+    realizedPnlUsdc?: number;
+    settleTxHash?: string;
     totalShares: number;
     avgEntryPrice: number;
     totalInvestedUsdc: number;
@@ -198,7 +202,7 @@ export async function runRemediation(): Promise<void> {
     // -------------------------------------------------------------------------
     // 1. Migration de l'index unique vers un index unique partiel (status: OPEN)
     // -------------------------------------------------------------------------
-    console.log("\n[1/5] Vérification de l'index unique partiel sur positions...");
+    console.log("\n[1/6] Vérification de l'index unique partiel sur positions...");
     const indexes = (await positionsCol.listIndexes().toArray()) as IndexInfo[];
     const legacyUniqueIdx = indexes.find(
         (idx) =>
@@ -227,7 +231,7 @@ export async function runRemediation(): Promise<void> {
     // -------------------------------------------------------------------------
     // 2. Audit live & classification des positions OPEN
     // -------------------------------------------------------------------------
-    console.log("\n[2/5] Audit live CLOB/Gamma des positions OPEN...");
+    console.log("\n[2/6] Audit live CLOB/Gamma des positions OPEN...");
     const openPositions = (await positionsCol
         .find({ status: { $ne: "CLOSED" } })
         .toArray()) as unknown as RawPositionDoc[];
@@ -381,7 +385,7 @@ export async function runRemediation(): Promise<void> {
     // -------------------------------------------------------------------------
     // 3. Purge des trades REJECTED de spam (SOLDE_INSUFFISANT / COOLDOWN > 24h)
     // -------------------------------------------------------------------------
-    console.log("\n[3/5] Analyse des trades REJECTED de spam (> 24h)...");
+    console.log("\n[3/6] Analyse des trades REJECTED de spam (> 24h)...");
     const cutoff24hMs = Date.now() - 24 * 60 * 60 * 1000;
     const spamFilter = {
         status: "REJECTED",
@@ -396,9 +400,154 @@ export async function runRemediation(): Promise<void> {
     }
 
     // -------------------------------------------------------------------------
+    // 3b. Réparation des doublons conditionId clôturés (payouts intervertis & settleTxHash bloqués)
+    // -------------------------------------------------------------------------
+    console.log(
+        "\n[4/6] Audit des doublons conditionId clôturés (payouts intervertis & unredeemed bloqués)..."
+    );
+    const duplicateClosedGroups = (await positionsCol
+        .aggregate([
+            {
+                $match: {
+                    status: "CLOSED",
+                    closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_LOSS"] },
+                },
+            },
+            {
+                $group: {
+                    _id: "$conditionId",
+                    count: { $sum: 1 },
+                    docs: { $push: "$$ROOT" },
+                },
+            },
+            { $match: { count: { $gt: 1 } } },
+        ])
+        .toArray()) as Array<{ _id: string; count: number; docs: RawPositionDoc[] }>;
+
+    let swappedClosedRepairedCount = 0;
+    for (const group of duplicateClosedGroups) {
+        const hasPayoutMismatch = group.docs.some((doc) => {
+            if (doc.closeReason !== "RESOLVED_WIN") return false;
+            const nominalPayout = Number(doc.totalShares.toFixed(2));
+            return Math.abs((doc.settledPayoutUsdc ?? 0) - nominalPayout) > 0.05;
+        });
+        if (!hasPayoutMismatch) continue;
+
+        const [clobRes, gammaRes] = await Promise.all([
+            fetchClobMarket(group._id),
+            fetchGammaMarket(group._id),
+        ]);
+
+        let winningOutcome: string | null =
+            clobRes.data?.tokens?.find((t) => t.winner === true)?.outcome ?? null;
+
+        if (!winningOutcome && gammaRes.market) {
+            const prices = parseJsonArray(gammaRes.market.outcomePrices).map((p) => Number(p));
+            const outcomes = parseJsonArray(gammaRes.market.outcomes).map((o) => String(o));
+            const winIdx = prices.findIndex((p) => Number.isFinite(p) && p >= 0.99);
+            if (winIdx >= 0 && outcomes[winIdx]) {
+                winningOutcome = outcomes[winIdx];
+            }
+        }
+
+        if (!winningOutcome) {
+            console.warn(
+                `  ⚠️ Impossible de confirmer l'issue gagnante pour doublon ${group._id.slice(0, 16)}..., ignoré.`
+            );
+            continue;
+        }
+
+        const existingTxHash = group.docs.find((d) => Boolean(d.settleTxHash))?.settleTxHash;
+
+        for (const doc of group.docs) {
+            const isWin =
+                doc.outcomeLabel.trim().toLowerCase() === winningOutcome.trim().toLowerCase();
+            const expectedReason = isWin ? "RESOLVED_WIN" : "RESOLVED_LOSS";
+            const expectedPayout = isWin ? Number(doc.totalShares.toFixed(2)) : 0;
+            const expectedPnl = Number((expectedPayout - doc.totalInvestedUsdc).toFixed(2));
+            const expectedPrice = isWin ? 1.0 : 0.0;
+
+            const needsFix =
+                doc.closeReason !== expectedReason ||
+                Math.abs((doc.settledPayoutUsdc ?? 0) - expectedPayout) > 0.01 ||
+                Math.abs((doc.realizedPnlUsdc ?? 0) - expectedPnl) > 0.01 ||
+                (!isWin && Boolean(doc.settleTxHash));
+
+            if (!needsFix) continue;
+
+            swappedClosedRepairedCount++;
+            console.log(
+                `  [SWAPPED] ${doc.positionId} (${doc.outcomeLabel}) : ${doc.closeReason} pay=$${(doc.settledPayoutUsdc ?? 0).toFixed(2)} -> ${expectedReason} pay=$${expectedPayout.toFixed(2)} (PnL=${expectedPnl >= 0 ? "+" : ""}${expectedPnl.toFixed(2)})`
+            );
+
+            if (applyMode) {
+                const setOp: Record<string, unknown> = {
+                    closeReason: expectedReason,
+                    settledPayoutUsdc: expectedPayout,
+                    realizedPnlUsdc: expectedPnl,
+                    currentMarketPrice: expectedPrice,
+                    currentMarketValueUsdc: expectedPayout,
+                    updatedAt: Date.now(),
+                };
+                if (isWin && !doc.settleTxHash && (existingTxHash || isDryRun)) {
+                    setOp.settleTxHash =
+                        existingTxHash ??
+                        `sim_tx_redeem_remediated_${Date.now()}_${group._id.slice(0, 10)}`;
+                }
+                const updateOp: Record<string, unknown> = { $set: setOp };
+                if (!isWin && doc.settleTxHash) {
+                    updateOp.$unset = { settleTxHash: "" };
+                }
+                await positionsCol.updateOne({ _id: doc._id }, updateOp);
+            }
+        }
+    }
+
+    const stuckUnredeemedDocs = (await positionsCol
+        .find({
+            status: "CLOSED",
+            closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
+            settledPayoutUsdc: { $gt: 0 },
+            $or: [
+                { settleTxHash: { $exists: false } },
+                { settleTxHash: "" },
+                { settleTxHash: null },
+            ],
+        })
+        .toArray()) as unknown as RawPositionDoc[];
+
+    let stuckUnredeemedRepairedCount = 0;
+    for (const doc of stuckUnredeemedDocs) {
+        const redeemedSibling = (await positionsCol.findOne({
+            conditionId: doc.conditionId,
+            status: "CLOSED",
+            settleTxHash: { $exists: true, $nin: ["", null] },
+        })) as unknown as RawPositionDoc | null;
+
+        const txToApply =
+            redeemedSibling?.settleTxHash ??
+            (isDryRun
+                ? `sim_tx_redeem_remediated_${Date.now()}_${doc.conditionId.slice(0, 10)}`
+                : undefined);
+
+        if (!txToApply) continue;
+
+        stuckUnredeemedRepairedCount++;
+        console.log(
+            `  [UNREDEEMED] ${doc.positionId} (${doc.conditionId.slice(0, 14)}...) -> settleTxHash=${txToApply}`
+        );
+        if (applyMode) {
+            await positionsCol.updateOne(
+                { _id: doc._id },
+                { $set: { settleTxHash: txToApply, updatedAt: Date.now() } }
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 4. Resynchronisation de targets.stats
     // -------------------------------------------------------------------------
-    console.log("\n[4/5] Resynchronisation de targets.stats depuis positions & trades...");
+    console.log("\n[5/6] Resynchronisation de targets.stats depuis positions & trades...");
     const [posAgg, tradeAgg, allTargets] = await Promise.all([
         positionsCol
             .aggregate([
@@ -504,6 +653,12 @@ export async function runRemediation(): Promise<void> {
     );
     console.log(
         `  • Positions OPEN avec endDate/eventSlug réparés       : ${metadataRepairedCount}`
+    );
+    console.log(
+        `  • Positions doublons clôturées interverties réparées  : ${swappedClosedRepairedCount}`
+    );
+    console.log(
+        `  • Positions unredeemed bloquées rattrapées            : ${stuckUnredeemedRepairedCount}`
     );
     console.log(`  • Trades REJECTED spam (>24h) éligibles / purgés      : ${spamCount}`);
     console.log(`  • Targets stats resynchronisées                       : ${targetsUpdatedCount}`);

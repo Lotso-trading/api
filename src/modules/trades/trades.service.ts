@@ -1,5 +1,5 @@
 import type { ExecutedTrade, TradesQuery } from "@lotso-trading/shared";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
@@ -7,6 +7,7 @@ import {
     escapeRegex,
     normalizePagination,
 } from "../../common/utils/pagination.util.ts";
+import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { type TradeDocument, TradeModel } from "../../database/schemas/trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
@@ -28,7 +29,10 @@ export class TradesService {
         @InjectModel(TargetModel.name)
         private readonly targetModel: Model<TargetDocument>,
         private readonly positionsService: PositionsService,
-        private readonly eventsGateway: EventsGateway
+        private readonly eventsGateway: EventsGateway,
+        @Optional()
+        @InjectModel(ConfigModel.name)
+        private readonly configModel?: Model<ConfigDocument>
     ) {}
 
     async findAll(query: TradesQuery): Promise<{
@@ -171,6 +175,12 @@ export class TradesService {
                 }
             )
             .exec();
+
+        if (this.configModel && typeof this.configModel.updateOne === "function") {
+            await this.configModel
+                .updateOne({ key: "singleton" }, { $set: { peakRealizedPnlUsdc: 0 } })
+                .exec();
+        }
 
         this.eventsGateway.broadcast("simulation:reset", { timestamp: Date.now() });
         return {
