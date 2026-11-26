@@ -14,6 +14,7 @@ import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
 import {
     buildTimestampMsExpr,
+    CLOSED_CANCELLED_MATCH,
     CLOSED_LOSS_MATCH,
     CLOSED_POSITION_STATS_ACCUMULATORS,
     CLOSED_WIN_MATCH,
@@ -46,6 +47,7 @@ export class PositionsService implements OnModuleInit {
         // La vérification des marchés clôturés/résolus est exclusivement de la responsabilité du service Bot.
         this.metadataService
             .sanitizeCorruptedEventSlugs(this.positionModel)
+            .then(() => this.metadataService.sanitizeCorruptedEndDates(this.positionModel))
             .then(() => this.metadataService.backfillMissingMetadata(this.positionModel))
             .catch((err: unknown) => {
                 console.warn("[PositionsService] Erreur assainissement/backfill metadata:", err);
@@ -54,6 +56,10 @@ export class PositionsService implements OnModuleInit {
 
     async sanitizeCorruptedEventSlugs(): Promise<number> {
         return await this.metadataService.sanitizeCorruptedEventSlugs(this.positionModel);
+    }
+
+    async sanitizeCorruptedEndDates(): Promise<number> {
+        return await this.metadataService.sanitizeCorruptedEndDates(this.positionModel);
     }
 
     async resolveMarketMetadata(
@@ -96,19 +102,20 @@ export class PositionsService implements OnModuleInit {
     private async updateTargetClosedStats(
         targetAddress: string | undefined,
         realizedPnlUsdc: number,
-        isWin: boolean
+        outcome: "WIN" | "LOSS" | "CANCELLED"
     ): Promise<void> {
         if (!targetAddress) return;
+        const incPayload: Record<string, number> = {
+            "stats.realizedPnlUsdc": realizedPnlUsdc,
+        };
+        if (outcome === "WIN") {
+            incPayload["stats.wonTrades"] = 1;
+        } else if (outcome === "LOSS") {
+            incPayload["stats.lostTrades"] = 1;
+        }
+
         await this.targetModel
-            .updateOne(
-                { address: targetAddress.toLowerCase() },
-                {
-                    $inc: {
-                        "stats.realizedPnlUsdc": realizedPnlUsdc,
-                        ...(isWin ? { "stats.wonTrades": 1 } : { "stats.lostTrades": 1 }),
-                    },
-                }
-            )
+            .updateOne({ address: targetAddress.toLowerCase() }, { $inc: incPayload })
             .catch((err: unknown) =>
                 console.warn("[PositionsService] Erreur mise à jour stats cible sur clôture:", err)
             );
@@ -160,12 +167,16 @@ export class PositionsService implements OnModuleInit {
         }
 
         const isWin = dto.closeReason === "RESOLVED_WIN";
+        const isCancelled = dto.closeReason === "RESOLVED_CANCELLED";
+        const cancelPayoutPrice = dto.payoutPricePerShare ?? 0.5;
         const settledPayoutUsdc =
             dto.settledPayoutUsdc !== undefined
                 ? Number(dto.settledPayoutUsdc.toFixed(2))
                 : isWin
                   ? Number(existing.totalShares.toFixed(2))
-                  : 0;
+                  : isCancelled
+                    ? Number((existing.totalShares * cancelPayoutPrice).toFixed(2))
+                    : 0;
         const realizedPnlUsdc = Number((settledPayoutUsdc - existing.totalInvestedUsdc).toFixed(2));
         const closedAt = dto.closedAt ?? Date.now();
 
@@ -174,12 +185,17 @@ export class PositionsService implements OnModuleInit {
                 ? 1.0
                 : dto.closeReason === "RESOLVED_LOSS"
                   ? 0.0
-                  : existing.totalShares > 0
-                    ? Math.min(
-                          1,
-                          Math.max(0, Number((settledPayoutUsdc / existing.totalShares).toFixed(4)))
-                      )
-                    : 0.0;
+                  : isCancelled
+                    ? cancelPayoutPrice
+                    : existing.totalShares > 0
+                      ? Math.min(
+                            1,
+                            Math.max(
+                                0,
+                                Number((settledPayoutUsdc / existing.totalShares).toFixed(4))
+                            )
+                        )
+                      : 0.0;
 
         const updatedDoc = await this.positionModel.findOneAndUpdate(
             {
@@ -201,7 +217,7 @@ export class PositionsService implements OnModuleInit {
                     updatedAt: closedAt,
                 },
             },
-            { new: true }
+            { returnDocument: "after" }
         );
 
         if (!updatedDoc) {
@@ -216,10 +232,16 @@ export class PositionsService implements OnModuleInit {
             realizedPnlUsdc,
         });
 
+        const targetOutcome: "WIN" | "LOSS" | "CANCELLED" = isCancelled
+            ? "CANCELLED"
+            : isWin || realizedPnlUsdc > 0
+              ? "WIN"
+              : "LOSS";
+
         await this.updateTargetClosedStats(
             updatedDoc.targetAddress,
             realizedPnlUsdc,
-            isWin || realizedPnlUsdc > 0
+            targetOutcome
         );
 
         const mapped = this.mapToPosition(updatedDoc.toObject());
@@ -281,7 +303,7 @@ export class PositionsService implements OnModuleInit {
         const docs = await this.positionModel
             .find({
                 status: "CLOSED",
-                closeReason: "RESOLVED_WIN",
+                closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
                 settledPayoutUsdc: { $gt: 0 },
                 $or: [
                     { settleTxHash: { $exists: false } },
@@ -299,14 +321,14 @@ export class PositionsService implements OnModuleInit {
     async recordPositionRedeemed(conditionId: string, txHash: string): Promise<OpenPosition> {
         const updated = await this.positionModel
             .findOneAndUpdate(
-                { conditionId },
+                { conditionId, status: "CLOSED" },
                 {
                     $set: {
                         settleTxHash: txHash,
                         updatedAt: Date.now(),
                     },
                 },
-                { new: true }
+                { returnDocument: "after" }
             )
             .lean()
             .exec();
@@ -347,6 +369,8 @@ export class PositionsService implements OnModuleInit {
             Object.assign(matchQuery, CLOSED_WIN_MATCH);
         } else if (query.status === "LOSS") {
             Object.assign(matchQuery, CLOSED_LOSS_MATCH);
+        } else if (query.status === "CANCELLED") {
+            Object.assign(matchQuery, CLOSED_CANCELLED_MATCH);
         }
 
         const since = query.since ? Number(query.since) : undefined;
@@ -550,7 +574,7 @@ export class PositionsService implements OnModuleInit {
                         updatedAt: trade.executedAt,
                     },
                 },
-                { new: true }
+                { returnDocument: "after" }
             );
 
             if (!updated) return null;
@@ -566,7 +590,7 @@ export class PositionsService implements OnModuleInit {
             await this.updateTargetClosedStats(
                 updated.targetAddress,
                 updated.realizedPnlUsdc ?? 0,
-                (updated.realizedPnlUsdc ?? 0) > 0
+                (updated.realizedPnlUsdc ?? 0) > 0 ? "WIN" : "LOSS"
             );
 
             const mapped = this.mapToPosition(updated.toObject());

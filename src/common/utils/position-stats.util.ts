@@ -7,27 +7,49 @@ export interface RawClosedStatsDoc {
     totalShares?: number;
     winCount?: number;
     lossCount?: number;
+    cancelledCount?: number;
     totalGains?: number;
     totalLosses?: number;
     count?: number;
 }
 
 /**
+ * Expression MongoDB canonique définissant une position annulée (résolution 50/50 Polymarket).
+ * Exclue du dénominateur du Win Rate tout en restant incluse dans le bilan financier (PnL/Payout).
+ */
+export const CLOSED_CANCELLED_EXPR = {
+    $eq: ["$closeReason", "RESOLVED_CANCELLED"],
+} as const;
+
+export const CLOSED_CANCELLED_MATCH: Record<string, unknown> = {
+    closeReason: "RESOLVED_CANCELLED",
+};
+
+/**
  * Expression MongoDB canonique définissant une position clôturée gagnante :
  * - résolution officielle gagnante (`RESOLVED_WIN`), OU
  * - clôture anticipée (`WHALE_SELL` / `MANUAL`) avec un PnL réalisé strictement positif.
- * Garantit que `winCount + lossCount === count` partout (Synthèse, Journal, Bilans, Cibles).
+ * Les marchés annulés (`RESOLVED_CANCELLED`) sont exclus des victoires et défaites.
+ * Garantit `winCount + lossCount + cancelledCount === count` partout.
  */
 export const CLOSED_WIN_EXPR = {
-    $or: [{ $eq: ["$closeReason", "RESOLVED_WIN"] }, { $gt: ["$realizedPnlUsdc", 0] }],
+    $and: [
+        { $ne: ["$closeReason", "RESOLVED_CANCELLED"] },
+        { $or: [{ $eq: ["$closeReason", "RESOLVED_WIN"] }, { $gt: ["$realizedPnlUsdc", 0] }] },
+    ],
+} as const;
+
+export const CLOSED_LOSS_EXPR = {
+    $and: [{ $ne: ["$closeReason", "RESOLVED_CANCELLED"] }, { $not: [CLOSED_WIN_EXPR] }],
 } as const;
 
 export const CLOSED_WIN_MATCH: Record<string, unknown> = {
+    closeReason: { $ne: "RESOLVED_CANCELLED" },
     $or: [{ closeReason: "RESOLVED_WIN" }, { realizedPnlUsdc: { $gt: 0 } }],
 };
 
 export const CLOSED_LOSS_MATCH: Record<string, unknown> = {
-    closeReason: { $ne: "RESOLVED_WIN" },
+    closeReason: { $nin: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
     $or: [{ realizedPnlUsdc: { $lte: 0 } }, { realizedPnlUsdc: { $exists: false } }],
 };
 
@@ -46,7 +68,12 @@ export const CLOSED_POSITION_STATS_ACCUMULATORS = {
     },
     lossCount: {
         $sum: {
-            $cond: [CLOSED_WIN_EXPR, 0, 1],
+            $cond: [CLOSED_LOSS_EXPR, 1, 0],
+        },
+    },
+    cancelledCount: {
+        $sum: {
+            $cond: [CLOSED_CANCELLED_EXPR, 1, 0],
         },
     },
     totalGains: {
@@ -70,11 +97,13 @@ export function formatClosedPositionsTotals(statsDoc?: RawClosedStatsDoc): Close
     const totalShares = Number(statsDoc?.totalShares || 0);
     const winCount = Number(statsDoc?.winCount || 0);
     const lossCount = Number(statsDoc?.lossCount || 0);
+    const cancelledCount = Number(statsDoc?.cancelledCount || 0);
     const totalGains = Number(statsDoc?.totalGains || 0);
     const totalLosses = Number(statsDoc?.totalLosses || 0);
 
     const avgEntryPrice = totalShares > 0 ? totalInvested / totalShares : 0;
-    const winRate = count > 0 ? (winCount / count) * 100 : 0;
+    const decidedCount = winCount + lossCount;
+    const winRate = decidedCount > 0 ? (winCount / decidedCount) * 100 : 0;
     const roiPercent = totalInvested > 0 ? (netPnl / totalInvested) * 100 : 0;
 
     return {
@@ -88,6 +117,7 @@ export function formatClosedPositionsTotals(statsDoc?: RawClosedStatsDoc): Close
         avgEntryPrice,
         winCount,
         lossCount,
+        cancelledCount,
         winRate: Math.round(winRate * 100) / 100,
         roiPercent: Math.round(roiPercent * 100) / 100,
     };

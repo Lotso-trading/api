@@ -486,6 +486,7 @@ export class MetricsService {
             totalShares: 0,
             winCount: 0,
             lossCount: 0,
+            cancelledCount: 0,
         };
 
         for (const periodKey of allKeys) {
@@ -507,6 +508,8 @@ export class MetricsService {
                 (globalAccumulator.totalShares || 0) + formatted.totalShares;
             globalAccumulator.winCount = (globalAccumulator.winCount || 0) + formatted.winCount;
             globalAccumulator.lossCount = (globalAccumulator.lossCount || 0) + formatted.lossCount;
+            globalAccumulator.cancelledCount =
+                (globalAccumulator.cancelledCount || 0) + (formatted.cancelledCount || 0);
 
             allPeriods.push({
                 periodKey,

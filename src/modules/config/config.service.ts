@@ -143,7 +143,7 @@ export class BotConfigService {
                         }),
                     },
                 },
-                { new: true }
+                { returnDocument: "after" }
             )
             .lean()
             .exec();

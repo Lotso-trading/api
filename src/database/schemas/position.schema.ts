@@ -32,8 +32,11 @@ export class PositionModel {
     @Prop({ required: true, default: "OPEN", enum: ["OPEN", "CLOSED"], index: true })
     status!: "OPEN" | "CLOSED";
 
-    @Prop({ required: false, enum: ["RESOLVED_WIN", "RESOLVED_LOSS", "WHALE_SELL", "MANUAL"] })
-    closeReason?: "RESOLVED_WIN" | "RESOLVED_LOSS" | "WHALE_SELL" | "MANUAL";
+    @Prop({
+        required: false,
+        enum: ["RESOLVED_WIN", "RESOLVED_LOSS", "RESOLVED_CANCELLED", "WHALE_SELL", "MANUAL"],
+    })
+    closeReason?: "RESOLVED_WIN" | "RESOLVED_LOSS" | "RESOLVED_CANCELLED" | "WHALE_SELL" | "MANUAL";
 
     @Prop({ required: false })
     settledPayoutUsdc?: number;
@@ -80,6 +83,10 @@ export class PositionModel {
 
 export const PositionSchema = SchemaFactory.createForClass(PositionModel);
 
-// Index composé unique pour lookup en O(1) lors des ordres de vente SELL
-PositionSchema.index({ conditionId: 1, assetAddress: 1 }, { unique: true });
+// Index composé unique partiel : garantit une seule position OPEN par (conditionId, assetAddress)
+// tout en autorisant une ré-entrée après une clôture (ex: WHALE_SELL).
+PositionSchema.index(
+    { conditionId: 1, assetAddress: 1 },
+    { unique: true, partialFilterExpression: { status: "OPEN" } }
+);
 PositionSchema.index({ targetAddress: 1, updatedAt: -1 });

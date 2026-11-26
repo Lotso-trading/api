@@ -532,3 +532,116 @@ Deno.test("PositionsService - sanitizeCorruptedEventSlugs supprime xi-jinping-ou
     assertEquals((updateFilter as { eventSlug: string }).eventSlug, "xi-jinping-out-before-2027");
     assertEquals((updateOp as { $unset: { eventSlug: string } }).$unset.eventSlug, "");
 });
+
+Deno.test("PositionsService - closePosition gère RESOLVED_CANCELLED (50/50) sans compter en victoire ni défaite cible", async () => {
+    let targetUpdateInc: Record<string, number> | null = null;
+
+    const mockPos = {
+        _id: "pos_cancel_atomic",
+        positionId: "pos_cancel_atomic",
+        conditionId: "0xe4701628a8a5a26993f4949c5e74712be1dba01793d3cd0eb7006c3c9dadf38c",
+        assetAddress:
+            "86238856930269158297633894715344370305155758731248529282208377802102469059377",
+        marketSlug: "ufc-kev-uro-2026-11-14",
+        marketQuestion: "UFC 334: Kevin Holland vs. Uroš Medic",
+        outcomeLabel: "Uroš Medic",
+        status: "OPEN",
+        totalShares: 20.92,
+        avgEntryPrice: 0.5813,
+        totalInvestedUsdc: 12.16,
+        currentMarketPrice: 0.5813,
+        currentMarketValueUsdc: 12.16,
+        unrealizedPnlUsdc: 0,
+        unrealizedPnlPercent: 0,
+        targetAddress: "0xf0318c3200000000000000000000000000000001",
+        openedAt: 1730000000000,
+        updatedAt: 1730000000000,
+    };
+
+    const mockPositionModel = {
+        findOne: () => Promise.resolve(mockPos),
+        findOneAndUpdate: (_filter: unknown, update: { $set: Record<string, unknown> }) =>
+            Promise.resolve({
+                ...mockPos,
+                ...update.$set,
+                toObject: () => ({ ...mockPos, ...update.$set }),
+            }),
+    };
+
+    const mockTargetModel = {
+        findOne: () => ({
+            lean: () => ({ exec: () => Promise.resolve({ alias: "BreakTheBank" }) }),
+        }),
+        updateOne: (_filter: unknown, update: { $inc: Record<string, number> }) => {
+            targetUpdateInc = update.$inc;
+            return Promise.resolve({ modifiedCount: 1 });
+        },
+    };
+
+    const service = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway,
+        { sendClosedPositionAlert: () => Promise.resolve() } as unknown as DiscordNotifierService
+    );
+
+    const closed = await service.closePosition(mockPos.conditionId, {
+        closeReason: "RESOLVED_CANCELLED",
+        payoutPricePerShare: 0.5,
+    });
+
+    assertEquals(closed?.status, "CLOSED");
+    assertEquals(closed?.closeReason, "RESOLVED_CANCELLED");
+    assertEquals(closed?.settledPayoutUsdc, 10.46);
+    assertEquals(closed?.realizedPnlUsdc, -1.7);
+    assertEquals(closed?.currentMarketPrice, 0.5);
+    const incObj = targetUpdateInc as unknown as Record<string, number>;
+    assertEquals(incObj["stats.realizedPnlUsdc"], -1.7);
+    assertEquals(incObj["stats.wonTrades"], undefined);
+    assertEquals(incObj["stats.lostTrades"], undefined);
+});
+
+Deno.test("PositionsService - resolveMarketMetadata privilégie l'heure exacte Gamma sur CLOB minuit T00:00:00Z", async () => {
+    const originalFetch = globalThis.fetch;
+    const cid = "0xb5af1a1657125484fef6159ea091da17942ffc17b551439aa8b8b0cd4180c2a8";
+
+    globalThis.fetch = ((url: string | URL | Request) => {
+        const urlStr = String(url);
+        if (urlStr.includes("clob.polymarket.com")) {
+            return Promise.resolve(
+                new Response(JSON.stringify({ end_date_iso: "2026-11-26T00:00:00Z" }), {
+                    status: 200,
+                })
+            );
+        }
+        if (urlStr.includes("gamma-api.polymarket.com")) {
+            return Promise.resolve(
+                new Response(
+                    JSON.stringify([
+                        {
+                            conditionId: cid,
+                            endDate: "2026-11-26T18:00:00Z",
+                            events: [{ slug: "nfl-chi-det-2026-11-26" }],
+                        },
+                    ]),
+                    { status: 200 }
+                )
+            );
+        }
+        return Promise.resolve(new Response("{}", { status: 404 }));
+    }) as typeof fetch;
+
+    try {
+        const service = new PositionsService(
+            {} as unknown as Model<PositionDocument>,
+            {} as unknown as Model<TargetDocument>,
+            { broadcast: () => {} } as unknown as EventsGateway,
+            {} as unknown as DiscordNotifierService
+        );
+        const meta = await service.resolveMarketMetadata(cid);
+        assertEquals(meta.endDate, "2026-11-26T18:00:00Z");
+        assertEquals(meta.eventSlug, "nfl-chi-det-2026-11-26");
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
+});

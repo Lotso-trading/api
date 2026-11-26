@@ -3,6 +3,7 @@ import type { Model } from "mongoose";
 import type { PositionDocument } from "../../database/schemas/position.schema.ts";
 
 const CORRUPTED_EVENT_SLUG = "xi-jinping-out-before-2027";
+const CORRUPTED_END_DATE = "2027-01-01T04:59:00Z";
 const IGNORED_MARKET_SLUGS = new Set(["market", "polymarket-market", "polygon-onchain"]);
 
 interface CachedMarketMetadata {
@@ -18,6 +19,7 @@ export interface PositionMetadataFields {
     assetAddress?: string;
     endDate?: string;
     eventSlug?: string;
+    status?: string;
 }
 
 @Injectable()
@@ -26,6 +28,23 @@ export class PolymarketMetadataService {
 
     isCorruptedEventSlug(eventSlug?: string, marketSlug?: string): boolean {
         return eventSlug === CORRUPTED_EVENT_SLUG && marketSlug !== CORRUPTED_EVENT_SLUG;
+    }
+
+    isCorruptedEndDate(endDate?: string, marketSlug?: string): boolean {
+        return endDate === CORRUPTED_END_DATE && marketSlug !== CORRUPTED_EVENT_SLUG;
+    }
+
+    isMidnightTruncatedEndDate(endDate?: string): boolean {
+        return typeof endDate === "string" && endDate.endsWith("T00:00:00Z");
+    }
+
+    shouldRefreshEndDate(doc: PositionMetadataFields): boolean {
+        if (!doc.endDate) return true;
+        if (this.isCorruptedEndDate(doc.endDate, doc.marketSlug)) return true;
+        if (doc.status === "CLOSED") return false;
+        if (this.isMidnightTruncatedEndDate(doc.endDate)) return true;
+        const parsed = new Date(doc.endDate).getTime();
+        return !Number.isNaN(parsed) && parsed <= Date.now();
     }
 
     async sanitizeCorruptedEventSlugs(positionModel: Model<PositionDocument>): Promise<number> {
@@ -49,6 +68,27 @@ export class PolymarketMetadataService {
         }
     }
 
+    async sanitizeCorruptedEndDates(positionModel: Model<PositionDocument>): Promise<number> {
+        try {
+            const cleanupResult = await positionModel.updateMany(
+                {
+                    endDate: CORRUPTED_END_DATE,
+                    marketSlug: { $ne: CORRUPTED_EVENT_SLUG },
+                },
+                { $unset: { endDate: "" } }
+            );
+            if (cleanupResult.modifiedCount > 0) {
+                console.log(
+                    `[PolymarketMetadata] ${cleanupResult.modifiedCount} position(s) avec endDate corrompue (${CORRUPTED_END_DATE}) nettoyée(s).`
+                );
+            }
+            return cleanupResult.modifiedCount;
+        } catch (err: unknown) {
+            console.warn("[PolymarketMetadata] Erreur nettoyage endDate corrompue:", err);
+            return 0;
+        }
+    }
+
     async backfillMissingMetadata(positionModel: Model<PositionDocument>): Promise<void> {
         try {
             const positionsToBackfill = await positionModel
@@ -57,6 +97,11 @@ export class PolymarketMetadataService {
                         { endDate: { $exists: false } },
                         { endDate: "" },
                         { endDate: null },
+                        { status: { $ne: "CLOSED" }, endDate: /T00:00:00Z$/ },
+                        {
+                            endDate: CORRUPTED_END_DATE,
+                            marketSlug: { $ne: CORRUPTED_EVENT_SLUG },
+                        },
                         { eventSlug: { $exists: false } },
                         { eventSlug: "" },
                         { eventSlug: null },
@@ -101,9 +146,10 @@ export class PolymarketMetadataService {
         doc: T,
         positionModel: Model<PositionDocument>
     ): Promise<boolean> {
-        const isCorrupted = this.isCorruptedEventSlug(doc.eventSlug, doc.marketSlug);
+        const isCorruptedSlug = this.isCorruptedEventSlug(doc.eventSlug, doc.marketSlug);
+        const needsEndDate = this.shouldRefreshEndDate(doc);
         if (
-            (!doc.endDate || !doc.eventSlug || isCorrupted) &&
+            (needsEndDate || !doc.eventSlug || isCorruptedSlug) &&
             doc.conditionId &&
             doc.conditionId !== "0x"
         ) {
@@ -113,11 +159,11 @@ export class PolymarketMetadataService {
                 doc.assetAddress
             );
             const updateFields: Record<string, string> = {};
-            if (resolved.endDate && !doc.endDate) {
+            if (resolved.endDate && needsEndDate && resolved.endDate !== doc.endDate) {
                 doc.endDate = resolved.endDate;
                 updateFields.endDate = resolved.endDate;
             }
-            if (resolved.eventSlug && (!doc.eventSlug || isCorrupted)) {
+            if (resolved.eventSlug && (!doc.eventSlug || isCorruptedSlug)) {
                 doc.eventSlug = resolved.eventSlug;
                 updateFields.eventSlug = resolved.eventSlug;
             }
@@ -146,13 +192,14 @@ export class PolymarketMetadataService {
             }
         }
 
+        let clobFallbackDate: string | undefined;
         let resolvedDate: string | undefined;
         let resolvedEventSlug: string | undefined;
 
         const isHexConditionId = conditionId.startsWith("0x") && conditionId.length >= 64;
         const isTokenIdDecimal = !isHexConditionId && /^\d+$/.test(conditionId);
 
-        // 1. Appel CLOB API
+        // 1. Appel CLOB API (conservé en fallback car end_date_iso est souvent tronqué à T00:00:00Z)
         try {
             const clobUrl = isTokenIdDecimal
                 ? `https://clob.polymarket.com/markets?token_id=${conditionId}`
@@ -166,40 +213,43 @@ export class PolymarketMetadataService {
                     game_start_time?: string;
                     endDate?: string;
                 };
-                resolvedDate = data?.end_date_iso || data?.game_start_time || data?.endDate;
+                clobFallbackDate = data?.endDate || data?.end_date_iso || data?.game_start_time;
             }
         } catch (_err: unknown) {
             // Poursuite vers Gamma
         }
 
-        // 2. Appel Gamma API par condition_ids
+        // 2. Appel Gamma API par condition_ids (prioritaire pour endDate exacte + eventSlug)
         if (isHexConditionId) {
-            try {
-                const res = await fetch(
-                    `https://gamma-api.polymarket.com/markets?condition_ids=${conditionId}`,
-                    { signal: AbortSignal.timeout(5000) }
-                );
-                if (res.ok) {
-                    const list = (await res.json()) as Array<{
-                        conditionId?: string;
-                        endDate?: string;
-                        endDateIso?: string;
-                        game_start_time?: string;
-                        events?: Array<{ slug?: string }>;
-                    }>;
-                    const matched = Array.isArray(list)
-                        ? list.find(
-                              (m) => m?.conditionId?.toLowerCase() === conditionId.toLowerCase()
-                          )
-                        : undefined;
-                    if (matched) {
-                        resolvedDate ??=
-                            matched.endDate || matched.endDateIso || matched.game_start_time;
-                        resolvedEventSlug ??= matched.events?.[0]?.slug;
+            for (const suffix of ["", "&closed=true"]) {
+                try {
+                    const res = await fetch(
+                        `https://gamma-api.polymarket.com/markets?condition_ids=${conditionId}${suffix}`,
+                        { signal: AbortSignal.timeout(5000) }
+                    );
+                    if (res.ok) {
+                        const list = (await res.json()) as Array<{
+                            conditionId?: string;
+                            endDate?: string;
+                            endDateIso?: string;
+                            game_start_time?: string;
+                            events?: Array<{ slug?: string }>;
+                        }>;
+                        const matched = Array.isArray(list)
+                            ? list.find(
+                                  (m) => m?.conditionId?.toLowerCase() === conditionId.toLowerCase()
+                              )
+                            : undefined;
+                        if (matched) {
+                            resolvedDate ??=
+                                matched.endDate || matched.endDateIso || matched.game_start_time;
+                            resolvedEventSlug ??= matched.events?.[0]?.slug;
+                            break;
+                        }
                     }
+                } catch (_err: unknown) {
+                    // Poursuite vers fallback suivant
                 }
-            } catch (_err: unknown) {
-                // Poursuite vers Token ID / Slug
             }
         }
 
@@ -305,6 +355,9 @@ export class PolymarketMetadataService {
                 }
             }
         }
+
+        // Fallback final sur CLOB si Gamma n'a renvoyé aucune date
+        resolvedDate ??= clobFallbackDate;
 
         if (resolvedDate || resolvedEventSlug) {
             this.cache.set(conditionId, {

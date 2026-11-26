@@ -101,6 +101,7 @@ export async function run(): Promise<void> {
     // 3. Calcul des statistiques globales
     let wonCount = 0;
     let lostCount = 0;
+    let cancelledCount = 0;
     let whaleSellCount = 0;
     let totalInvestedUsdc = 0;
     let totalPayoutUsdc = 0;
@@ -109,6 +110,7 @@ export async function run(): Promise<void> {
     for (const pos of positions) {
         const invested = pos.totalInvestedUsdc || 0;
         const isWin = pos.closeReason === "RESOLVED_WIN";
+        const isCancelled = pos.closeReason === "RESOLVED_CANCELLED";
         const nominalWinPayout = isWin ? Math.round((pos.totalShares || 0) * 100) / 100 : undefined;
         const payout =
             nominalWinPayout !== undefined
@@ -129,7 +131,12 @@ export async function run(): Promise<void> {
         totalPayoutUsdc += payout;
         totalRealizedPnlUsdc += pnl;
 
-        if (pos.closeReason === "RESOLVED_WIN" || (pnl > 0 && !pos.closeReason?.includes("SELL"))) {
+        if (isCancelled) {
+            cancelledCount++;
+        } else if (
+            pos.closeReason === "RESOLVED_WIN" ||
+            (pnl > 0 && !pos.closeReason?.includes("SELL"))
+        ) {
             wonCount++;
         } else if (pos.closeReason === "RESOLVED_LOSS" || (pnl < 0 && payout === 0)) {
             lostCount++;
@@ -138,15 +145,17 @@ export async function run(): Promise<void> {
         }
     }
 
+    const decidedCount = wonCount + lostCount;
     const summary: ClosedPositionsSummary = {
         totalCount: positions.length,
         wonCount,
         lostCount,
+        cancelledCount,
         whaleSellCount,
         totalInvestedUsdc: Math.round(totalInvestedUsdc * 100) / 100,
         totalPayoutUsdc: Math.round(totalPayoutUsdc * 100) / 100,
         totalRealizedPnlUsdc: Math.round(totalRealizedPnlUsdc * 100) / 100,
-        winRatePercent: positions.length > 0 ? (wonCount / positions.length) * 100 : 0,
+        winRatePercent: decidedCount > 0 ? (wonCount / decidedCount) * 100 : 0,
     };
 
     // 4. Envoi du Récapitulatif Global

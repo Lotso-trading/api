@@ -2,6 +2,9 @@ import "reflect-metadata";
 import { assertEquals } from "jsr:@std/assert";
 import type { Model } from "mongoose";
 import {
+    CLOSED_CANCELLED_EXPR,
+    CLOSED_CANCELLED_MATCH,
+    CLOSED_LOSS_EXPR,
     CLOSED_LOSS_MATCH,
     CLOSED_POSITION_STATS_ACCUMULATORS,
     CLOSED_WIN_EXPR,
@@ -321,9 +324,14 @@ Deno.test("MetricsService - getPerformanceHistory réconcilie PnL réalisé + va
     assertEquals(last?.whaleCumulativeUsdc, 160);
 });
 
-Deno.test("position-stats.util - harmonise les règles W/L pour RESOLVED_WIN, WHALE_SELL et MANUAL", () => {
+Deno.test("position-stats.util - harmonise les règles W/L/CANCELLED pour RESOLVED_WIN, RESOLVED_CANCELLED, WHALE_SELL et MANUAL", () => {
     assertEquals(CLOSED_POSITION_STATS_ACCUMULATORS.winCount.$sum.$cond[0], CLOSED_WIN_EXPR);
-    assertEquals(CLOSED_POSITION_STATS_ACCUMULATORS.lossCount.$sum.$cond[0], CLOSED_WIN_EXPR);
+    assertEquals(CLOSED_POSITION_STATS_ACCUMULATORS.lossCount.$sum.$cond[0], CLOSED_LOSS_EXPR);
+    assertEquals(
+        CLOSED_POSITION_STATS_ACCUMULATORS.cancelledCount.$sum.$cond[0],
+        CLOSED_CANCELLED_EXPR
+    );
     assertEquals(Array.isArray(CLOSED_WIN_MATCH.$or), true);
-    assertEquals(CLOSED_LOSS_MATCH.closeReason, { $ne: "RESOLVED_WIN" });
+    assertEquals(CLOSED_LOSS_MATCH.closeReason, { $nin: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] });
+    assertEquals(CLOSED_CANCELLED_MATCH.closeReason, "RESOLVED_CANCELLED");
 });

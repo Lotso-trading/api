@@ -52,7 +52,7 @@ export class DiscordNotifierService {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(8000),
             });
 
             if (!res.ok) {
@@ -72,7 +72,7 @@ export class DiscordNotifierService {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(8000),
             });
 
             if (!res.ok) {

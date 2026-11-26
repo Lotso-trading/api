@@ -3,7 +3,7 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
-import { CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
+import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
@@ -41,7 +41,7 @@ export class TargetsService {
                         },
                         lostTrades: {
                             $sum: {
-                                $cond: [CLOSED_WIN_EXPR, 0, 1],
+                                $cond: [CLOSED_LOSS_EXPR, 1, 0],
                             },
                         },
                     },
@@ -150,7 +150,7 @@ export class TargetsService {
         }
 
         const updated = await this.targetModel
-            .findByIdAndUpdate(id, updateOp, { new: true })
+            .findByIdAndUpdate(id, updateOp, { returnDocument: "after" })
             .lean()
             .exec();
 

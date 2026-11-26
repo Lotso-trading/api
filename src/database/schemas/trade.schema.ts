@@ -18,6 +18,9 @@ export class TradeModel {
     @Prop({ required: true, index: true })
     conditionId!: string;
 
+    @Prop({ required: false, lowercase: true, trim: true })
+    assetAddress?: string;
+
     @Prop({ required: false })
     marketSlug?: string;
 
