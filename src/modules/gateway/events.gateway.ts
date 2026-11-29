@@ -9,7 +9,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private readonly botSockets = new Set<WebSocket>();
     private readonly botPresenceListeners = new Set<(isOnline: boolean) => void>();
     private readonly botVersionListeners = new Set<(version: string | null) => void>();
+    private readonly botDryRunListeners = new Set<(dryRun: boolean | null) => void>();
     private botVersion: string | null = null;
+    private botDryRun: boolean | null = null;
 
     onBotPresenceChange(listener: (isOnline: boolean) => void): void {
         this.botPresenceListeners.add(listener);
@@ -17,6 +19,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
 
     onBotVersionChange(listener: (version: string | null) => void): void {
         this.botVersionListeners.add(listener);
+    }
+
+    onBotDryRunChange(listener: (dryRun: boolean | null) => void): void {
+        this.botDryRunListeners.add(listener);
     }
 
     isBotConnected(): boolean {
@@ -27,12 +33,25 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         return this.botVersion;
     }
 
+    getBotDryRun(): boolean | null {
+        return this.botDryRun;
+    }
+
     setBotVersion(version: string | null): void {
         const normalized = version?.trim() || null;
         if (this.botVersion !== normalized) {
             this.botVersion = normalized;
             for (const listener of this.botVersionListeners) {
                 listener(this.botVersion);
+            }
+        }
+    }
+
+    setBotDryRun(dryRun: boolean | null): void {
+        if (this.botDryRun !== dryRun) {
+            this.botDryRun = dryRun;
+            for (const listener of this.botDryRunListeners) {
+                listener(this.botDryRun);
             }
         }
     }
@@ -48,10 +67,14 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 const url = new URL(req.url || "", `http://localhost:${this.port}`);
                 const isBotByUrl = url.searchParams.get("role") === "bot";
                 const versionFromUrl = url.searchParams.get("version");
+                const dryRunFromUrl = url.searchParams.get("dryRun");
 
                 if (isBotByUrl) {
                     if (versionFromUrl) {
                         this.setBotVersion(versionFromUrl);
+                    }
+                    if (dryRunFromUrl === "true" || dryRunFromUrl === "false") {
+                        this.setBotDryRun(dryRunFromUrl === "true");
                     }
                     this.registerBotSocket(socket);
                 }
@@ -62,10 +85,14 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                             event?: string;
                             role?: string;
                             version?: string;
+                            dryRun?: boolean;
                         };
                         if (data?.event === "bot:identify" || data?.role === "bot") {
                             if (typeof data.version === "string" && data.version.trim()) {
                                 this.setBotVersion(data.version);
+                            }
+                            if (typeof data.dryRun === "boolean") {
+                                this.setBotDryRun(data.dryRun);
                             }
                             this.registerBotSocket(socket);
                         }
@@ -109,6 +136,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 `[EventsGateway] Bot déconnecté du WebSocket (actifs: ${this.botSockets.size})`
             );
             if (this.botSockets.size === 0) {
+                this.setBotDryRun(null);
                 for (const listener of this.botPresenceListeners) {
                     listener(false);
                 }

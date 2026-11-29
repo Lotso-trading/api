@@ -31,6 +31,7 @@ export interface GlobalMetrics {
     currentPositionsValueUsdc: number;
     unrealizedPnlUsdc: number;
     realizedPnlUsdc: number;
+    dailyRealizedPnlUsdc: number;
     peakRealizedPnlUsdc: number;
     totalSettledPayoutUsdc: number;
     availableCashUsdc: number;
@@ -172,6 +173,9 @@ export class MetricsService {
     }
 
     async getMetrics(): Promise<GlobalMetrics> {
+        const now = new Date();
+        const startOfUtcDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+
         const [tradeAgg, positionAgg, closedAgg, activeTargetsCount, rejectedCount, configDoc] =
             await Promise.all([
                 this.tradeModel.aggregate([
@@ -202,6 +206,20 @@ export class MetricsService {
                         $group: {
                             _id: null,
                             totalRealizedPnl: { $sum: "$realizedPnlUsdc" },
+                            dailyRealizedPnl: {
+                                $sum: {
+                                    $cond: [
+                                        {
+                                            $gte: [
+                                                buildTimestampMsExpr("$closedAt", "$updatedAt"),
+                                                startOfUtcDayMs,
+                                            ],
+                                        },
+                                        "$realizedPnlUsdc",
+                                        0,
+                                    ],
+                                },
+                            },
                             totalSettledPayout: { $sum: "$settledPayoutUsdc" },
                             count: { $sum: 1 },
                         },
@@ -221,6 +239,7 @@ export class MetricsService {
         };
         const closedStats = closedAgg[0] || {
             totalRealizedPnl: 0,
+            dailyRealizedPnl: 0,
             totalSettledPayout: 0,
             count: 0,
         };
@@ -232,6 +251,7 @@ export class MetricsService {
         );
         const totalInvestedUsdc = Number(positionStats.totalInvested || 0);
         const realizedPnlUsdc = Number(closedStats.totalRealizedPnl || 0);
+        const dailyRealizedPnlUsdc = Number(closedStats.dailyRealizedPnl || 0);
         const storedPeak =
             typeof configDoc?.peakRealizedPnlUsdc === "number" &&
             Number.isFinite(configDoc.peakRealizedPnlUsdc)
@@ -267,6 +287,7 @@ export class MetricsService {
             currentPositionsValueUsdc,
             unrealizedPnlUsdc: Number(positionStats.totalUnrealizedPnl || 0),
             realizedPnlUsdc,
+            dailyRealizedPnlUsdc,
             peakRealizedPnlUsdc,
             totalSettledPayoutUsdc: Number(closedStats.totalSettledPayout || 0),
             availableCashUsdc,

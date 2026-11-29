@@ -1,4 +1,11 @@
-import type { RiskConfig, UpdateRiskConfigInput } from "@lotso-trading/shared";
+import {
+    DEFAULT_RISK_CONFIG,
+    type MinTradeBehavior,
+    type RiskConfig,
+    type SellExitStrategy,
+    type SizingMode,
+    type UpdateRiskConfigInput,
+} from "@lotso-trading/shared";
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
@@ -6,9 +13,40 @@ import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { MetricsService } from "../metrics/metrics.service.ts";
 
+const EDITABLE_CONFIG_FIELDS = [
+    "sizingMode",
+    "balancePercentPerTrade",
+    "fixedTradeAmountUsdc",
+    "whaleProportionPercent",
+    "maxSlippagePercent",
+    "rejectWhenOrderbookUnavailable",
+    "maxCapPerTradeUsdc",
+    "maxExposurePerMarketUsdc",
+    "maxExposurePerTargetUsdc",
+    "minCashReserveUsdc",
+    "minTradeSizeUsdc",
+    "minTradeBehavior",
+    "minWhaleTradeUsdc",
+    "buyCooldownSeconds",
+    "maxOpenPositions",
+    "maxDailyLossUsdc",
+    "allowMarketAccumulation",
+    "minPrice",
+    "maxPrice",
+    "copySellOrders",
+    "sellExitStrategy",
+    "sellExitPercent",
+    "autoRedeemEnabled",
+    "simulatedBalanceUsdc",
+    "maxAllocatedCapitalUsdc",
+    "profitReinvestmentPercent",
+    "isBotRunning",
+] as const;
+
 @Injectable()
 export class BotConfigService {
     private isBotOnlineState = false;
+    private botRuntimeDryRun: boolean | null = null;
 
     constructor(
         @InjectModel(ConfigModel.name)
@@ -16,8 +54,17 @@ export class BotConfigService {
         private readonly eventsGateway: EventsGateway,
         private readonly metricsService: MetricsService
     ) {
-        this.eventsGateway.onBotPresenceChange(async (isOnline: boolean) => {
+        this.eventsGateway.onBotPresenceChange?.(async (isOnline: boolean) => {
             this.isBotOnlineState = isOnline;
+            if (!isOnline) {
+                this.botRuntimeDryRun = null;
+            }
+            const cfg = await this.getConfig();
+            this.eventsGateway.broadcast("config:updated", cfg);
+        });
+
+        this.eventsGateway.onBotDryRunChange?.(async (dryRun: boolean | null) => {
+            this.botRuntimeDryRun = dryRun;
             const cfg = await this.getConfig();
             this.eventsGateway.broadcast("config:updated", cfg);
         });
@@ -31,10 +78,21 @@ export class BotConfigService {
         this.isBotOnlineState = isOnline;
     }
 
-    async recordHeartbeat(version?: string): Promise<void> {
+    getEffectiveDryRun(): boolean {
+        const gatewayDryRun = this.eventsGateway.getBotDryRun?.() ?? null;
+        if (this.botRuntimeDryRun !== null) return this.botRuntimeDryRun;
+        if (gatewayDryRun !== null) return gatewayDryRun;
+        return Deno.env.get("DRY_RUN") !== "false";
+    }
+
+    async recordHeartbeat(version?: string, dryRun?: boolean): Promise<void> {
         this.setBotOnline(true);
         if (typeof version === "string" && version.trim()) {
             this.eventsGateway.setBotVersion(version);
+        }
+        if (typeof dryRun === "boolean") {
+            this.botRuntimeDryRun = dryRun;
+            this.eventsGateway.setBotDryRun?.(dryRun);
         }
         const cfg = await this.getConfig();
         this.eventsGateway.broadcast("config:updated", cfg);
@@ -42,27 +100,78 @@ export class BotConfigService {
 
     async recordShutdown(): Promise<void> {
         this.setBotOnline(false);
+        this.botRuntimeDryRun = null;
+        this.eventsGateway.setBotDryRun?.(null);
         const cfg = await this.getConfig();
         this.eventsGateway.broadcast("config:updated", cfg);
     }
 
     private mapToRiskConfig(doc: Record<string, unknown> | null | undefined): RiskConfig {
         return {
-            balancePercentPerTrade: Number(doc?.balancePercentPerTrade ?? 0.03),
-            maxSlippagePercent: Number(doc?.maxSlippagePercent ?? 2.0),
-            maxCapPerTradeUsdc: Number(doc?.maxCapPerTradeUsdc ?? 50.0),
-            maxExposurePerMarketUsdc: Number(doc?.maxExposurePerMarketUsdc ?? 150.0),
-            maxExposurePerTargetUsdc: Number(doc?.maxExposurePerTargetUsdc ?? 300.0),
-            minCashReserveUsdc: Number(doc?.minCashReserveUsdc ?? 5.0),
-            minTradeSizeUsdc: Number(doc?.minTradeSizeUsdc ?? 2.0),
-            minPrice: Number(doc?.minPrice ?? 0.05),
-            maxPrice: Number(doc?.maxPrice ?? 0.9),
-            copySellOrders: Boolean(doc?.copySellOrders ?? true),
-            dryRun: Boolean(doc?.dryRun ?? true),
-            simulatedBalanceUsdc: Number(doc?.simulatedBalanceUsdc ?? 1000.0),
-            maxAllocatedCapitalUsdc: Number(doc?.maxAllocatedCapitalUsdc ?? 0),
-            profitReinvestmentPercent: Number(doc?.profitReinvestmentPercent ?? 50.0),
-            isBotRunning: Boolean(doc?.isBotRunning ?? true),
+            sizingMode: (doc?.sizingMode as SizingMode) ?? DEFAULT_RISK_CONFIG.sizingMode,
+            balancePercentPerTrade: Number(
+                doc?.balancePercentPerTrade ?? DEFAULT_RISK_CONFIG.balancePercentPerTrade
+            ),
+            fixedTradeAmountUsdc: Number(
+                doc?.fixedTradeAmountUsdc ?? DEFAULT_RISK_CONFIG.fixedTradeAmountUsdc
+            ),
+            whaleProportionPercent: Number(
+                doc?.whaleProportionPercent ?? DEFAULT_RISK_CONFIG.whaleProportionPercent
+            ),
+            maxSlippagePercent: Number(
+                doc?.maxSlippagePercent ?? DEFAULT_RISK_CONFIG.maxSlippagePercent
+            ),
+            rejectWhenOrderbookUnavailable: Boolean(
+                doc?.rejectWhenOrderbookUnavailable ??
+                    DEFAULT_RISK_CONFIG.rejectWhenOrderbookUnavailable
+            ),
+            maxCapPerTradeUsdc: Number(
+                doc?.maxCapPerTradeUsdc ?? DEFAULT_RISK_CONFIG.maxCapPerTradeUsdc
+            ),
+            maxExposurePerMarketUsdc: Number(
+                doc?.maxExposurePerMarketUsdc ?? DEFAULT_RISK_CONFIG.maxExposurePerMarketUsdc
+            ),
+            maxExposurePerTargetUsdc: Number(
+                doc?.maxExposurePerTargetUsdc ?? DEFAULT_RISK_CONFIG.maxExposurePerTargetUsdc
+            ),
+            minCashReserveUsdc: Number(
+                doc?.minCashReserveUsdc ?? DEFAULT_RISK_CONFIG.minCashReserveUsdc
+            ),
+            minTradeSizeUsdc: Number(doc?.minTradeSizeUsdc ?? DEFAULT_RISK_CONFIG.minTradeSizeUsdc),
+            minTradeBehavior:
+                (doc?.minTradeBehavior as MinTradeBehavior) ?? DEFAULT_RISK_CONFIG.minTradeBehavior,
+            minWhaleTradeUsdc: Number(
+                doc?.minWhaleTradeUsdc ?? DEFAULT_RISK_CONFIG.minWhaleTradeUsdc
+            ),
+            buyCooldownSeconds: Number(
+                doc?.buyCooldownSeconds ?? DEFAULT_RISK_CONFIG.buyCooldownSeconds
+            ),
+            maxOpenPositions: Number(doc?.maxOpenPositions ?? DEFAULT_RISK_CONFIG.maxOpenPositions),
+            maxDailyLossUsdc: Number(doc?.maxDailyLossUsdc ?? DEFAULT_RISK_CONFIG.maxDailyLossUsdc),
+            allowMarketAccumulation: Boolean(
+                doc?.allowMarketAccumulation ?? DEFAULT_RISK_CONFIG.allowMarketAccumulation
+            ),
+            minPrice: Number(doc?.minPrice ?? DEFAULT_RISK_CONFIG.minPrice),
+            maxPrice: Number(doc?.maxPrice ?? DEFAULT_RISK_CONFIG.maxPrice),
+            copySellOrders: Boolean(doc?.copySellOrders ?? DEFAULT_RISK_CONFIG.copySellOrders),
+            sellExitStrategy:
+                (doc?.sellExitStrategy as SellExitStrategy) ?? DEFAULT_RISK_CONFIG.sellExitStrategy,
+            sellExitPercent: Number(doc?.sellExitPercent ?? DEFAULT_RISK_CONFIG.sellExitPercent),
+            autoRedeemEnabled: Boolean(
+                doc?.autoRedeemEnabled ?? DEFAULT_RISK_CONFIG.autoRedeemEnabled
+            ),
+            // Mode d'exécution piloté exclusivement par le serveur (.env DRY_RUN / runtime bot)
+            dryRun: this.getEffectiveDryRun(),
+            simulatedBalanceUsdc: Number(
+                doc?.simulatedBalanceUsdc ?? DEFAULT_RISK_CONFIG.simulatedBalanceUsdc
+            ),
+            maxAllocatedCapitalUsdc: Number(
+                doc?.maxAllocatedCapitalUsdc ?? DEFAULT_RISK_CONFIG.maxAllocatedCapitalUsdc
+            ),
+            profitReinvestmentPercent: Number(
+                doc?.profitReinvestmentPercent ?? DEFAULT_RISK_CONFIG.profitReinvestmentPercent
+            ),
+            isBotRunning: Boolean(doc?.isBotRunning ?? DEFAULT_RISK_CONFIG.isBotRunning),
             isBotOnline: this.isBotOnline(),
         };
     }
@@ -72,21 +181,8 @@ export class BotConfigService {
         if (!doc) {
             const created = new this.configModel({
                 key: "singleton",
-                balancePercentPerTrade: 0.03,
-                maxSlippagePercent: 2.0,
-                maxCapPerTradeUsdc: 50.0,
-                maxExposurePerMarketUsdc: 150.0,
-                maxExposurePerTargetUsdc: 300.0,
-                minCashReserveUsdc: 5.0,
-                minTradeSizeUsdc: 2.0,
-                minPrice: 0.05,
-                maxPrice: 0.9,
-                copySellOrders: true,
-                dryRun: true,
-                simulatedBalanceUsdc: 1000.0,
-                maxAllocatedCapitalUsdc: 0,
-                profitReinvestmentPercent: 50.0,
-                isBotRunning: true,
+                ...DEFAULT_RISK_CONFIG,
+                dryRun: this.getEffectiveDryRun(),
             });
             const saved = await created.save();
             doc = saved.toObject();
@@ -96,57 +192,35 @@ export class BotConfigService {
     }
 
     async updateConfig(dto: UpdateRiskConfigInput): Promise<RiskConfig> {
-        await this.getConfig(); // Assure la création du singleton
-        const updated = await this.configModel
-            .findOneAndUpdate(
-                { key: "singleton" },
-                {
-                    $set: {
-                        ...(dto.balancePercentPerTrade !== undefined && {
-                            balancePercentPerTrade: dto.balancePercentPerTrade,
-                        }),
-                        ...(dto.maxSlippagePercent !== undefined && {
-                            maxSlippagePercent: dto.maxSlippagePercent,
-                        }),
-                        ...(dto.maxCapPerTradeUsdc !== undefined && {
-                            maxCapPerTradeUsdc: dto.maxCapPerTradeUsdc,
-                        }),
-                        ...(dto.maxExposurePerMarketUsdc !== undefined && {
-                            maxExposurePerMarketUsdc: dto.maxExposurePerMarketUsdc,
-                        }),
-                        ...(dto.maxExposurePerTargetUsdc !== undefined && {
-                            maxExposurePerTargetUsdc: dto.maxExposurePerTargetUsdc,
-                        }),
-                        ...(dto.minCashReserveUsdc !== undefined && {
-                            minCashReserveUsdc: dto.minCashReserveUsdc,
-                        }),
-                        ...(dto.minTradeSizeUsdc !== undefined && {
-                            minTradeSizeUsdc: dto.minTradeSizeUsdc,
-                        }),
-                        ...(dto.minPrice !== undefined && { minPrice: dto.minPrice }),
-                        ...(dto.maxPrice !== undefined && { maxPrice: dto.maxPrice }),
-                        ...(dto.copySellOrders !== undefined && {
-                            copySellOrders: dto.copySellOrders,
-                        }),
-                        ...(dto.dryRun !== undefined && { dryRun: dto.dryRun }),
-                        ...(dto.simulatedBalanceUsdc !== undefined && {
-                            simulatedBalanceUsdc: dto.simulatedBalanceUsdc,
-                        }),
-                        ...(dto.maxAllocatedCapitalUsdc !== undefined && {
-                            maxAllocatedCapitalUsdc: dto.maxAllocatedCapitalUsdc,
-                        }),
-                        ...(dto.profitReinvestmentPercent !== undefined && {
-                            profitReinvestmentPercent: dto.profitReinvestmentPercent,
-                        }),
-                        ...(dto.isBotRunning !== undefined && {
-                            isBotRunning: dto.isBotRunning,
-                        }),
-                    },
-                },
-                { returnDocument: "after" }
-            )
-            .lean()
-            .exec();
+        const current = await this.getConfig();
+
+        const nextMinPrice = dto.minPrice ?? current.minPrice;
+        const nextMaxPrice = dto.maxPrice ?? current.maxPrice;
+        if (nextMinPrice >= nextMaxPrice) {
+            throw new BadRequestException(
+                `La cote minimale (${nextMinPrice}) doit être strictement inférieure à la cote maximale (${nextMaxPrice}).`
+            );
+        }
+
+        const setFields: Record<string, unknown> = {};
+        for (const key of EDITABLE_CONFIG_FIELDS) {
+            const val = dto[key];
+            if (val !== undefined) {
+                setFields[key] = val;
+            }
+        }
+
+        const updated =
+            Object.keys(setFields).length > 0
+                ? await this.configModel
+                      .findOneAndUpdate(
+                          { key: "singleton" },
+                          { $set: setFields },
+                          { returnDocument: "after" }
+                      )
+                      .lean()
+                      .exec()
+                : await this.configModel.findOne({ key: "singleton" }).lean().exec();
 
         const result = this.mapToRiskConfig(updated as unknown as Record<string, unknown>);
         this.eventsGateway.broadcast("config:updated", result);

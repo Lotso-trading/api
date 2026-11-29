@@ -14,6 +14,7 @@ import type { ConfigDocument } from "../src/database/schemas/config.schema.ts";
 import type { PositionDocument } from "../src/database/schemas/position.schema.ts";
 import type { TargetDocument } from "../src/database/schemas/target.schema.ts";
 import type { TradeDocument } from "../src/database/schemas/trade.schema.ts";
+import { BotConfigService } from "../src/modules/config/config.service.ts";
 import type { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
 import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
 import type { PositionsService } from "../src/modules/positions/positions.service.ts";
@@ -424,4 +425,119 @@ Deno.test("MetricsService - getMetrics garantit l'invariance du CASH sur RESOLVE
     assertEquals(afterNewHigh.peakRealizedPnlUsdc, 240.0);
     assertEquals(storedPeak, 240.0);
     assertEquals(persistedPeakUpdates, 2);
+});
+
+Deno.test("TargetsService - update gère les nouvelles surcharges nullables via $set et $unset", async () => {
+    let capturedUpdate: Record<string, unknown> = {};
+    const mockTargetModel = {
+        findByIdAndUpdate: (_id: string, update: Record<string, unknown>) => {
+            capturedUpdate = update;
+            return {
+                lean: () => ({
+                    exec: () =>
+                        Promise.resolve({
+                            _id: "target_2",
+                            address: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
+                            alias: "Whale Custom",
+                            enabled: true,
+                            weightMultiplier: 1.0,
+                            sizingModeOverride: "FIXED_USDC",
+                            fixedAmountUsdc: 25,
+                            copySellOrders: false,
+                            stats: {
+                                totalCopiedTrades: 0,
+                                totalCopiedVolumeUsdc: 0,
+                                realizedPnlUsdc: 0,
+                                winRatePercent: 0,
+                            },
+                        }),
+                }),
+            };
+        },
+    };
+    const mockPositionModel = { aggregate: () => Promise.resolve([]) };
+    const service = new TargetsService(
+        mockTargetModel as unknown as Model<TargetDocument>,
+        mockPositionModel as unknown as Model<PositionDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway
+    );
+
+    const updated = await service.update("target_2", {
+        sizingModeOverride: "FIXED_USDC",
+        fixedAmountUsdc: 25,
+        copySellOrders: false,
+        maxExposureUsdc: null,
+        minWhaleTradeUsdc: null,
+    });
+
+    assertEquals(
+        (capturedUpdate.$set as Record<string, unknown>)?.sizingModeOverride,
+        "FIXED_USDC"
+    );
+    assertEquals((capturedUpdate.$set as Record<string, unknown>)?.copySellOrders, false);
+    assertEquals(capturedUpdate.$unset, { maxExposureUsdc: "", minWhaleTradeUsdc: "" });
+    assertEquals(updated.sizingModeOverride, "FIXED_USDC");
+    assertEquals(updated.fixedAmountUsdc, 25);
+    assertEquals(updated.copySellOrders, false);
+});
+
+Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les nouveaux paramètres", async () => {
+    let capturedSet: Record<string, unknown> = {};
+    const storedDoc: Record<string, unknown> = {
+        key: "singleton",
+        dryRun: true,
+        sizingMode: "PERCENT_BALANCE",
+        balancePercentPerTrade: 0.03,
+        maxCapPerTradeUsdc: 50,
+        minPrice: 0.05,
+        maxPrice: 0.9,
+        copySellOrders: true,
+    };
+
+    const mockConfigModel = {
+        findOne: () => ({
+            lean: () => ({ exec: () => Promise.resolve(storedDoc) }),
+        }),
+        findOneAndUpdate: (_q: unknown, op: { $set?: Record<string, unknown> }) => {
+            capturedSet = op.$set ?? {};
+            Object.assign(storedDoc, capturedSet);
+            return {
+                lean: () => ({ exec: () => Promise.resolve(storedDoc) }),
+            };
+        },
+    };
+
+    let runtimeDryRun: boolean | null = false;
+    const mockGateway = {
+        onBotPresenceChange: () => {},
+        onBotDryRunChange: () => {},
+        isBotConnected: () => true,
+        getBotDryRun: () => runtimeDryRun,
+        setBotDryRun: (v: boolean | null) => {
+            runtimeDryRun = v;
+        },
+        setBotVersion: () => {},
+        broadcast: () => {},
+    } as unknown as EventsGateway;
+
+    const service = new BotConfigService(
+        mockConfigModel as unknown as Model<ConfigDocument>,
+        mockGateway,
+        {} as unknown as MetricsService
+    );
+
+    const updated = await service.updateConfig({
+        dryRun: true, // Ne doit pas écraser le runtime serveur (false)
+        sizingMode: "FIXED_USDC",
+        fixedTradeAmountUsdc: 20,
+        buyCooldownSeconds: 15,
+        minTradeBehavior: "SKIP",
+    });
+
+    assertEquals("dryRun" in capturedSet, false);
+    assertEquals(updated.dryRun, false);
+    assertEquals(updated.sizingMode, "FIXED_USDC");
+    assertEquals(updated.fixedTradeAmountUsdc, 20);
+    assertEquals(updated.buyCooldownSeconds, 15);
+    assertEquals(updated.minTradeBehavior, "SKIP");
 });

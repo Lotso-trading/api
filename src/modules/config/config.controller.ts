@@ -53,8 +53,10 @@ export class ConfigController {
     }
 
     @Post("heartbeat")
-    async heartbeat(@Body() body?: { version?: string }): Promise<{ success: boolean }> {
-        await this.configService.recordHeartbeat(body?.version);
+    async heartbeat(
+        @Body() body?: { version?: string; dryRun?: boolean }
+    ): Promise<{ success: boolean }> {
+        await this.configService.recordHeartbeat(body?.version, body?.dryRun);
         return { success: true };
     }
 
