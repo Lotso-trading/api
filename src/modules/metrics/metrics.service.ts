@@ -1,13 +1,24 @@
-import type {
-    PeriodGranularity,
-    PeriodSummaryItem,
-    PeriodSummaryQueryParsed,
-    PeriodSummaryResponse,
+import {
+    DEFAULT_RISK_CONFIG,
+    type PeriodGranularity,
+    type PeriodSummaryItem,
+    type PeriodSummaryQueryParsed,
+    type PeriodSummaryResponse,
+    type RiskConfig,
 } from "@lotso-trading/shared";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
+import {
+    buildPerformanceTimeline,
+    type PerformanceEventKind,
+    type PerformancePoint,
+    type TimelinePositionDoc,
+    type TimelineTargetDoc,
+    type TimelineTradeDoc,
+    type TimelineWhaleTradeDoc,
+} from "../../common/utils/performance-history.util.ts";
 import {
     buildTimestampMsExpr,
     CLOSED_POSITION_STATS_ACCUMULATORS,
@@ -18,7 +29,13 @@ import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { type TradeDocument, TradeModel } from "../../database/schemas/trade.schema.ts";
+import {
+    type WhaleTradeDocument,
+    WhaleTradeModel,
+} from "../../database/schemas/whale-trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
+
+export type { PerformanceEventKind, PerformancePoint };
 
 export interface GlobalMetrics {
     totalTradedVolumeUsdc: number;
@@ -37,20 +54,6 @@ export interface GlobalMetrics {
     availableCashUsdc: number;
     totalPortfolioValueUsdc: number;
     activeTargetsCount: number;
-}
-
-export interface PerformancePoint {
-    timestamp: number;
-    tradeId?: string;
-    side?: "BUY" | "SELL";
-    shares?: number;
-    price?: number;
-    costUsdc?: number;
-    targetAddress?: string;
-    targetAlias?: string;
-    myCumulativePnlUsdc: number;
-    portfolioValueUsdc: number;
-    whaleCumulativeUsdc: number;
 }
 
 const GRANULARITY_DATE_FORMAT: Record<PeriodGranularity, string> = {
@@ -163,7 +166,10 @@ export class MetricsService {
         private readonly targetModel: Model<TargetDocument>,
         @InjectModel(ConfigModel.name)
         private readonly configModel: Model<ConfigDocument>,
-        private readonly eventsGateway: EventsGateway
+        private readonly eventsGateway: EventsGateway,
+        @Optional()
+        @InjectModel(WhaleTradeModel.name)
+        private readonly whaleTradeModel?: Model<WhaleTradeDocument>
     ) {}
 
     async broadcastMetrics(): Promise<GlobalMetrics> {
@@ -297,21 +303,24 @@ export class MetricsService {
     }
 
     async getPerformanceHistory(): Promise<PerformancePoint[]> {
-        const [targets, trades, closedPositions, openPositions, configDoc] = await Promise.all([
-            this.targetModel.find({}).lean().exec(),
-            this.tradeModel.find({ status: "FILLED" }).sort({ executedAt: 1 }).lean().exec(),
-            this.positionModel.find({ status: "CLOSED" }).lean().exec(),
-            this.positionModel
-                .find({ status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } })
-                .lean()
-                .exec(),
-            this.configModel.findOne({ key: "singleton" }).lean().exec(),
-        ]);
-
-        const targetMap = new Map<string, string>();
-        for (const t of targets) {
-            targetMap.set(t.address.toLowerCase(), t.alias);
-        }
+        const [targets, trades, closedPositions, openPositions, configDoc, whaleTrades] =
+            await Promise.all([
+                this.targetModel.find({}).lean().exec(),
+                this.tradeModel
+                    .find({ status: { $in: ["FILLED", "REJECTED"] } })
+                    .sort({ executedAt: 1 })
+                    .lean()
+                    .exec(),
+                this.positionModel.find({ status: "CLOSED" }).lean().exec(),
+                this.positionModel
+                    .find({ status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } })
+                    .lean()
+                    .exec(),
+                this.configModel.findOne({ key: "singleton" }).lean().exec(),
+                this.whaleTradeModel
+                    ? this.whaleTradeModel.find({}).sort({ detectedAt: 1 }).lean().exec()
+                    : Promise.resolve([]),
+            ]);
 
         const initialCapital = Number(
             configDoc?.simulatedBalanceUsdc ??
@@ -319,125 +328,21 @@ export class MetricsService {
                 1000.0
         );
 
-        const toMs = (ts: number | undefined): number => {
-            const val = Number(ts || 0);
-            if (val <= 0) return 0;
-            return val < 100_000_000_000 ? val * 1000 : val;
+        const riskConfig: RiskConfig = {
+            ...DEFAULT_RISK_CONFIG,
+            ...(configDoc ? (configDoc as unknown as Partial<RiskConfig>) : {}),
+            simulatedBalanceUsdc: initialCapital,
         };
-        const round2 = (n: number): number => Math.round(n * 100) / 100;
 
-        type TimelineEvent =
-            | { kind: "CLOSE"; timestamp: number; position: (typeof closedPositions)[number] }
-            | { kind: "TRADE"; timestamp: number; trade: (typeof trades)[number] };
-
-        const events: TimelineEvent[] = [];
-        for (const pos of closedPositions) {
-            const ts = toMs(pos.closedAt ?? pos.updatedAt);
-            if (ts > 0) {
-                events.push({ kind: "CLOSE", timestamp: ts, position: pos });
-            }
-        }
-        for (const trade of trades) {
-            const ts = toMs(trade.executedAt);
-            if (ts > 0) {
-                events.push({ kind: "TRADE", timestamp: ts, trade });
-            }
-        }
-
-        events.sort((a, b) => {
-            if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
-            // Applique la clôture avant le trade au même horodatage (ex: WHALE_SELL)
-            if (a.kind === b.kind) return 0;
-            return a.kind === "CLOSE" ? -1 : 1;
+        return buildPerformanceTimeline({
+            targets: targets as unknown as readonly TimelineTargetDoc[],
+            trades: trades as unknown as readonly TimelineTradeDoc[],
+            closedPositions: closedPositions as unknown as readonly TimelinePositionDoc[],
+            openPositions: openPositions as unknown as readonly TimelinePositionDoc[],
+            whaleTrades: whaleTrades as unknown as readonly TimelineWhaleTradeDoc[],
+            initialCapital,
+            riskConfig,
         });
-
-        let runningCumulativePnl = 0.0;
-        let runningWhaleVolume = 0.0;
-
-        const points: PerformancePoint[] = [];
-
-        const firstEvent = events[0];
-        const startTimestamp =
-            firstEvent !== undefined ? firstEvent.timestamp - 60000 : Date.now() - 3600000;
-        points.push({
-            timestamp: startTimestamp,
-            myCumulativePnlUsdc: 0,
-            portfolioValueUsdc: round2(initialCapital),
-            whaleCumulativeUsdc: 0,
-        });
-
-        for (let i = 0; i < events.length; i++) {
-            const evt = events[i];
-            if (!evt) continue;
-            if (evt.kind === "CLOSE") {
-                runningCumulativePnl += Number(evt.position.realizedPnlUsdc || 0);
-                const nextEvt = events[i + 1];
-                // Si un trade (ex. SELL) survient au même timestamp, il portera l'état mis à jour
-                if (nextEvt && nextEvt.kind === "TRADE" && nextEvt.timestamp === evt.timestamp) {
-                    continue;
-                }
-                const targetAddr = evt.position.targetAddress?.toLowerCase();
-                const alias = targetAddr
-                    ? targetMap.get(targetAddr) || targetAddr.slice(0, 8)
-                    : undefined;
-                points.push({
-                    timestamp: evt.timestamp,
-                    targetAddress: evt.position.targetAddress,
-                    targetAlias: alias,
-                    myCumulativePnlUsdc: round2(runningCumulativePnl),
-                    portfolioValueUsdc: Math.max(0, round2(initialCapital + runningCumulativePnl)),
-                    whaleCumulativeUsdc: round2(runningWhaleVolume),
-                });
-            } else {
-                const trade = evt.trade;
-                const alias =
-                    targetMap.get(trade.targetAddress.toLowerCase()) ||
-                    trade.targetAddress.slice(0, 8);
-                runningWhaleVolume += Number(trade.costUsdc || 0);
-
-                points.push({
-                    timestamp: evt.timestamp,
-                    tradeId: trade.tradeId,
-                    side: trade.side,
-                    shares: trade.shares,
-                    price: trade.executedPrice,
-                    costUsdc: trade.costUsdc,
-                    targetAddress: trade.targetAddress,
-                    targetAlias: alias,
-                    myCumulativePnlUsdc: round2(runningCumulativePnl),
-                    portfolioValueUsdc: Math.max(0, round2(initialCapital + runningCumulativePnl)),
-                    whaleCumulativeUsdc: round2(runningWhaleVolume),
-                });
-            }
-        }
-
-        // Ancre le point final sur la valorisation live exacte (cash libre + valeur au carnet des positions ouvertes)
-        const openInvested = openPositions.reduce(
-            (acc, p) => acc + Number(p.totalInvestedUsdc || 0),
-            0
-        );
-        const openCurrentValue = openPositions.reduce(
-            (acc, p) => acc + Number(p.currentMarketValueUsdc || 0),
-            0
-        );
-        const availableCash = Math.max(0, initialCapital - openInvested + runningCumulativePnl);
-        const livePortfolioValue = round2(availableCash + openCurrentValue);
-        const lastPoint = points[points.length - 1];
-
-        if (
-            lastPoint &&
-            (events.length > 0 || openPositions.length > 0) &&
-            Math.abs(livePortfolioValue - lastPoint.portfolioValueUsdc) > 0.005
-        ) {
-            points.push({
-                timestamp: Math.max(Date.now(), lastPoint.timestamp + 1),
-                myCumulativePnlUsdc: round2(runningCumulativePnl),
-                portfolioValueUsdc: livePortfolioValue,
-                whaleCumulativeUsdc: round2(runningWhaleVolume),
-            });
-        }
-
-        return points;
     }
 
     async getPeriodSummary(query: PeriodSummaryQueryParsed): Promise<PeriodSummaryResponse> {

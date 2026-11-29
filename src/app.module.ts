@@ -8,6 +8,7 @@ import { PositionsModule } from "./modules/positions/positions.module.ts";
 import { SystemModule } from "./modules/system/system.module.ts";
 import { TargetsModule } from "./modules/targets/targets.module.ts";
 import { TradesModule } from "./modules/trades/trades.module.ts";
+import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts";
 
 @Module({
     imports: [
@@ -17,6 +18,7 @@ import { TradesModule } from "./modules/trades/trades.module.ts";
         SystemModule,
         TargetsModule,
         TradesModule,
+        WhaleTradesModule,
         PositionsModule,
         ConfigModule,
         MetricsModule,

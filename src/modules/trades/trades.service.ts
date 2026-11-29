@@ -10,6 +10,10 @@ import {
 import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { type TradeDocument, TradeModel } from "../../database/schemas/trade.schema.ts";
+import {
+    type WhaleTradeDocument,
+    WhaleTradeModel,
+} from "../../database/schemas/whale-trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { PositionsService } from "../positions/positions.service.ts";
 
@@ -32,7 +36,10 @@ export class TradesService {
         private readonly eventsGateway: EventsGateway,
         @Optional()
         @InjectModel(ConfigModel.name)
-        private readonly configModel?: Model<ConfigDocument>
+        private readonly configModel?: Model<ConfigDocument>,
+        @Optional()
+        @InjectModel(WhaleTradeModel.name)
+        private readonly whaleTradeModel?: Model<WhaleTradeDocument>
     ) {}
 
     async findAll(query: TradesQuery): Promise<{
@@ -121,6 +128,11 @@ export class TradesService {
             transactionHash: trade.transactionHash,
             status: trade.status,
             rejectionReason: trade.rejectionReason,
+            rejectionCategory: trade.rejectionCategory,
+            whaleShares: trade.whaleShares,
+            whaleSizeUsdc: trade.whaleSizeUsdc,
+            intendedOrderUsdc: trade.intendedOrderUsdc,
+            intendedShares: trade.intendedShares,
             isDryRun: trade.isDryRun,
             executedAt: trade.executedAt,
         });
@@ -159,6 +171,9 @@ export class TradesService {
 
     async resetSimulation(): Promise<{ success: boolean; deletedTradesCount: number }> {
         const deleteRes = await this.tradeModel.deleteMany({ isDryRun: true }).exec();
+        if (this.whaleTradeModel && typeof this.whaleTradeModel.deleteMany === "function") {
+            await this.whaleTradeModel.deleteMany({ isDryRun: true }).exec();
+        }
         await this.positionsService.clearPositions();
         await this.targetModel
             .updateMany(
@@ -211,6 +226,15 @@ export class TradesService {
             transactionHash: doc.transactionHash ? String(doc.transactionHash) : undefined,
             status: doc.status as ExecutedTrade["status"],
             rejectionReason: doc.rejectionReason ? String(doc.rejectionReason) : undefined,
+            rejectionCategory: doc.rejectionCategory
+                ? (doc.rejectionCategory as ExecutedTrade["rejectionCategory"])
+                : undefined,
+            whaleShares: doc.whaleShares !== undefined ? Number(doc.whaleShares) : undefined,
+            whaleSizeUsdc: doc.whaleSizeUsdc !== undefined ? Number(doc.whaleSizeUsdc) : undefined,
+            intendedOrderUsdc:
+                doc.intendedOrderUsdc !== undefined ? Number(doc.intendedOrderUsdc) : undefined,
+            intendedShares:
+                doc.intendedShares !== undefined ? Number(doc.intendedShares) : undefined,
             isDryRun: Boolean(doc.isDryRun),
             executedAt: Number(doc.executedAt),
         };

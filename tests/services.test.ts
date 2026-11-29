@@ -1,6 +1,7 @@
 import "reflect-metadata";
 import { assertEquals } from "jsr:@std/assert";
 import type { Model } from "mongoose";
+import { buildPerformanceTimeline } from "../src/common/utils/performance-history.util.ts";
 import {
     CLOSED_CANCELLED_EXPR,
     CLOSED_CANCELLED_MATCH,
@@ -14,6 +15,7 @@ import type { ConfigDocument } from "../src/database/schemas/config.schema.ts";
 import type { PositionDocument } from "../src/database/schemas/position.schema.ts";
 import type { TargetDocument } from "../src/database/schemas/target.schema.ts";
 import type { TradeDocument } from "../src/database/schemas/trade.schema.ts";
+import type { WhaleTradeDocument } from "../src/database/schemas/whale-trade.schema.ts";
 import { BotConfigService } from "../src/modules/config/config.service.ts";
 import type { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
 import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
@@ -21,6 +23,7 @@ import type { PositionsService } from "../src/modules/positions/positions.servic
 import { SystemService } from "../src/modules/system/system.service.ts";
 import { TargetsService } from "../src/modules/targets/targets.service.ts";
 import { TradesService } from "../src/modules/trades/trades.service.ts";
+import { WhaleTradesService } from "../src/modules/whale-trades/whale-trades.service.ts";
 
 Deno.test("TargetsService - update gère maxUsdcPerTrade=null via $unset et préserve les stats", async () => {
     let capturedUpdate: Record<string, unknown> = {};
@@ -540,4 +543,216 @@ Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les n
     assertEquals(updated.fixedTradeAmountUsdc, 20);
     assertEquals(updated.buyCooldownSeconds, 15);
     assertEquals(updated.minTradeBehavior, "SKIP");
+});
+
+Deno.test("WhaleTradesService - déduplique les marchés ouverts et résout WIN/LOSS selon l'issue", async () => {
+    const updates: Array<{ filter: Record<string, unknown>; update: Record<string, unknown> }> = [];
+    const broadcasted: Array<{ evt: string; payload: unknown }> = [];
+
+    const mockWhaleModel = {
+        find: (filter: Record<string, unknown>) => {
+            if (filter.conditionId) {
+                return {
+                    lean: () => ({
+                        exec: () =>
+                            Promise.resolve([
+                                { _id: "w1", outcomeLabel: "Yes", conditionId: "cond_abc" },
+                                { _id: "w2", outcomeLabel: "No", conditionId: "cond_abc" },
+                            ]),
+                    }),
+                };
+            }
+            return {
+                sort: () => ({
+                    limit: () => ({
+                        lean: () => ({
+                            exec: () =>
+                                Promise.resolve([
+                                    {
+                                        conditionId: "cond_abc",
+                                        outcomeLabel: "Yes",
+                                        marketSlug: "m1",
+                                    },
+                                    {
+                                        conditionId: "cond_abc",
+                                        outcomeLabel: "Yes",
+                                        marketSlug: "m1",
+                                    },
+                                    {
+                                        conditionId:
+                                            "0x03111111111111111111111111111100000000000000000000000000",
+                                        outcomeLabel: "Yes",
+                                    },
+                                    {
+                                        conditionId: "cond_abc",
+                                        outcomeLabel: "No",
+                                        marketSlug: "m1",
+                                    },
+                                ]),
+                        }),
+                    }),
+                }),
+            };
+        },
+        updateOne: (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            updates.push({ filter, update });
+            return Promise.resolve({ modifiedCount: 1 });
+        },
+    };
+
+    const service = new WhaleTradesService(
+        mockWhaleModel as unknown as Model<WhaleTradeDocument>,
+        {
+            broadcast: (evt: string, payload: unknown) => broadcasted.push({ evt, payload }),
+        } as unknown as EventsGateway
+    );
+
+    const unresolved = await service.findUnresolvedMarkets(10);
+    assertEquals(unresolved.length, 2);
+    assertEquals(unresolved[0]?.outcomeLabel, "Yes");
+    assertEquals(unresolved[1]?.outcomeLabel, "No");
+
+    const syncRes = await service.syncResolutions({
+        items: [
+            {
+                conditionId: "cond_abc",
+                isClosed: true,
+                resolutionType: "WIN_LOSS",
+                winningOutcome: "Yes",
+                resolvedAt: 1700001000000,
+            },
+        ],
+    });
+    assertEquals(syncRes.updatedCount, 2);
+    assertEquals(
+        (updates[0]?.update.$set as Record<string, unknown>)?.resolutionStatus,
+        "RESOLVED_WIN"
+    );
+    assertEquals(
+        (updates[1]?.update.$set as Record<string, unknown>)?.resolutionStatus,
+        "RESOLVED_LOSS"
+    );
+    assertEquals(broadcasted[0]?.evt, "metrics:updated");
+});
+
+Deno.test("buildPerformanceTimeline - suit trades baleines, rejets résolus (gains manqués / pertes évitées) et PnL baleines", () => {
+    const t0 = 1700000000000;
+    const points = buildPerformanceTimeline({
+        targets: [{ address: "0x1111111111111111111111111111111111111111", alias: "Whale1" }],
+        initialCapital: 1000,
+        nowMs: t0 + 500_000,
+        openPositions: [],
+        trades: [
+            {
+                tradeId: "bot_1",
+                detectedTradeId: "det_1",
+                targetAddress: "0x1111111111111111111111111111111111111111",
+                conditionId: "c1",
+                outcomeLabel: "Yes",
+                side: "BUY",
+                executedPrice: 0.5,
+                shares: 20,
+                costUsdc: 10,
+                status: "FILLED",
+                whaleShares: 2000,
+                whaleSizeUsdc: 1000,
+                executedAt: t0 + 10_000,
+            },
+        ],
+        closedPositions: [
+            {
+                conditionId: "c1",
+                outcomeLabel: "Yes",
+                targetAddress: "0x1111111111111111111111111111111111111111",
+                status: "CLOSED",
+                closeReason: "RESOLVED_WIN",
+                totalShares: 20,
+                totalInvestedUsdc: 10,
+                settledPayoutUsdc: 20,
+                realizedPnlUsdc: 10,
+                closedAt: t0 + 100_000,
+            },
+        ],
+        whaleTrades: [
+            // 1) Répliqué sur c1 -> baleine gagne +1000$ (2000 parts @ 0.50 -> 2000$), bot gagne +10$
+            {
+                detectedTradeId: "det_1",
+                targetAddress: "0x1111111111111111111111111111111111111111",
+                conditionId: "c1",
+                outcomeLabel: "Yes",
+                side: "BUY",
+                price: 0.5,
+                sizeShares: 2000,
+                sizeUsdc: 1000,
+                detectedAt: t0 + 10_000,
+                botAction: "REPLICATED",
+                botTradeId: "bot_1",
+                botCostUsdc: 10,
+                botShares: 20,
+                resolutionStatus: "RESOLVED_WIN",
+                payoutPricePerShare: 1,
+                resolvedAt: t0 + 100_000,
+            },
+            // 2) Rejeté SOLDE_INSUFFISANT sur c2 qui GAGNE -> gain manqué +20$ (mise prévue 20$ @ 0.50 -> 40 parts)
+            {
+                detectedTradeId: "det_2",
+                targetAddress: "0x1111111111111111111111111111111111111111",
+                conditionId: "c2",
+                outcomeLabel: "Yes",
+                side: "BUY",
+                price: 0.5,
+                sizeShares: 1000,
+                sizeUsdc: 500,
+                detectedAt: t0 + 120_000,
+                botAction: "REJECTED",
+                rejectionReason: "SOLDE_INSUFFISANT",
+                rejectionCategory: "CAPITAL_BALANCE",
+                intendedOrderUsdc: 20,
+                intendedShares: 40,
+                resolutionStatus: "RESOLVED_WIN",
+                payoutPricePerShare: 1,
+                resolvedAt: t0 + 200_000,
+            },
+            // 3) Rejeté SLIPPAGE_EXCESSIF sur c3 qui PERD -> perte évitée -15$ (baleine vend à perte partiellement avant)
+            {
+                detectedTradeId: "det_3",
+                targetAddress: "0x1111111111111111111111111111111111111111",
+                conditionId: "c3",
+                outcomeLabel: "No",
+                side: "BUY",
+                price: 0.6,
+                sizeShares: 500,
+                sizeUsdc: 300,
+                detectedAt: t0 + 220_000,
+                botAction: "REJECTED",
+                rejectionReason: "SLIPPAGE_EXCESSIF",
+                rejectionCategory: "SLIPPAGE",
+                intendedOrderUsdc: 15,
+                intendedShares: 25,
+                resolutionStatus: "RESOLVED_LOSS",
+                payoutPricePerShare: 0,
+                resolvedAt: t0 + 300_000,
+            },
+        ],
+    });
+
+    const replicated = points.find(
+        (p) => p.detectedTradeId === "det_1" && p.eventKind === "REPLICATED"
+    );
+    assertEquals(replicated?.whaleSizeUsdc, 1000);
+    assertEquals(replicated?.botCumulativeInvestedUsdc, 10);
+
+    const rejGain = points.find((p) => p.detectedTradeId === "det_2" && p.eventKind === "REJECTED");
+    assertEquals(rejGain?.potentialPnlUsdc, 20);
+    assertEquals(rejGain?.rejectionCategory, "CAPITAL_BALANCE");
+
+    const rejLoss = points.find((p) => p.detectedTradeId === "det_3" && p.eventKind === "REJECTED");
+    assertEquals(rejLoss?.potentialPnlUsdc, -15);
+    assertEquals(rejLoss?.rejectionCategory, "SLIPPAGE");
+
+    const last = points[points.length - 1];
+    // Baleine : +1000 (c1) +500 (c2) -300 (c3) = +1200$ sur 1800$ misés
+    assertEquals(last?.whaleCumulativePnlUsdc, 1200);
+    assertEquals(last?.whaleCumulativeInvestedUsdc, 1800);
+    assertEquals(last?.myCumulativePnlUsdc, 10);
 });
