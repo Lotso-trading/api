@@ -1,5 +1,5 @@
 import "reflect-metadata";
-import { assertEquals } from "jsr:@std/assert";
+import { assertEquals, assertMatch } from "jsr:@std/assert";
 import type { Model } from "mongoose";
 import { buildPerformanceTimeline } from "../src/common/utils/performance-history.util.ts";
 import {
@@ -212,11 +212,11 @@ Deno.test("MetricsService - getPeriodSummary agrège par période, trie et calcu
     assertEquals(summary.avgNetPnlPerPeriod, 5);
 });
 
-Deno.test("SystemService - expose les versions de api, bot et shared", () => {
+Deno.test("SystemService - expose les versions de api, bot et shared avec leur build", () => {
     const mockGateway = {
         onBotPresenceChange: () => {},
         onBotVersionChange: () => {},
-        getBotVersion: () => "1.2.3",
+        getBotVersion: () => "1.2.3 (build #4)",
         isBotConnected: () => true,
         broadcast: () => {},
     } as unknown as EventsGateway;
@@ -225,10 +225,10 @@ Deno.test("SystemService - expose les versions de api, bot et shared", () => {
     const versions = systemService.getVersions();
 
     assertEquals(typeof versions.api, "string");
-    assertEquals(versions.api.length > 0, true);
-    assertEquals(versions.bot, "1.2.3");
+    assertMatch(versions.api, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertEquals(versions.bot, "1.2.3 (build #4)");
     assertEquals(typeof versions.shared, "string");
-    assertEquals(versions.shared.length > 0, true);
+    assertMatch(versions.shared, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
     assertEquals(versions.botOnline, true);
 });
 

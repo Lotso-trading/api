@@ -1,14 +1,15 @@
-import type { ServiceVersions } from "@lotso-trading/shared";
+import {
+    formatBuildVersion,
+    parseDenoJsonVersion,
+    type ServiceVersions,
+} from "@lotso-trading/shared";
 import { Injectable } from "@nestjs/common";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 
 function readVersionFromJson(fileUrl: URL, fallback: string): string {
     try {
         const raw = Deno.readTextFileSync(fileUrl);
-        const parsed = JSON.parse(raw) as { version?: string; build?: string };
-        if (parsed.version) {
-            return parsed.version;
-        }
+        return parseDenoJsonVersion(raw, fallback);
     } catch {
         // Fallback silencieux si le fichier n'est pas accessible
     }
@@ -27,23 +28,26 @@ export class SystemService {
             import.meta.url
         );
 
-        this.apiVersion = Deno.env.get("API_VERSION") || readVersionFromJson(apiDenoJson, "1.0.0");
+        const envApiVersion = Deno.env.get("API_VERSION")?.trim();
+        this.apiVersion = envApiVersion
+            ? formatBuildVersion(envApiVersion)
+            : readVersionFromJson(apiDenoJson, "1.0.0");
 
         let installedSharedVersion = "";
         try {
-            const installedSharedPkg = new URL(
-                "../package.json",
-                import.meta.resolve("@lotso-trading/shared")
-            );
-            installedSharedVersion = readVersionFromJson(installedSharedPkg, "");
+            const resolvedShared = import.meta.resolve("@lotso-trading/shared");
+            if (!resolvedShared.includes("/packages/shared/src/")) {
+                const installedSharedPkg = new URL("../package.json", resolvedShared);
+                installedSharedVersion = readVersionFromJson(installedSharedPkg, "");
+            }
         } catch {
             // Fallback silencieux si la résolution échoue
         }
 
-        this.sharedVersion =
-            Deno.env.get("SHARED_VERSION") ||
-            installedSharedVersion ||
-            readVersionFromJson(workspaceSharedDeno, "1.0.0");
+        const envSharedVersion = Deno.env.get("SHARED_VERSION")?.trim();
+        this.sharedVersion = envSharedVersion
+            ? formatBuildVersion(envSharedVersion)
+            : installedSharedVersion || readVersionFromJson(workspaceSharedDeno, "1.0.0");
 
         this.eventsGateway.onBotPresenceChange(() => {
             this.broadcastVersions();
