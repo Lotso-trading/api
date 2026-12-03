@@ -11,6 +11,10 @@ import {
 import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
 import {
     buildPerformanceDashboard,
@@ -171,6 +175,7 @@ const CACHE_INVALIDATING_EVENTS = new Set([
 ]);
 
 interface CachedPerformanceBase {
+    readonly isDryRun: boolean;
     readonly rawPoints: PerformancePoint[];
     readonly targets: TimelineTargetDoc[];
     readonly initialCapital: number;
@@ -227,11 +232,13 @@ export class MetricsService {
     async getMetrics(): Promise<GlobalMetrics> {
         const now = new Date();
         const startOfUtcDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+        const isDryRun = resolveEffectiveDryRun(this.eventsGateway);
+        const dryFilter = buildDryRunFilter(isDryRun);
 
         const [tradeAgg, positionAgg, closedAgg, activeTargetsCount, rejectedCount, configDoc] =
             await Promise.all([
                 this.tradeModel.aggregate([
-                    { $match: { status: "FILLED" } },
+                    { $match: { status: "FILLED", ...dryFilter } },
                     {
                         $group: {
                             _id: null,
@@ -241,7 +248,13 @@ export class MetricsService {
                     },
                 ]),
                 this.positionModel.aggregate([
-                    { $match: { status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } } },
+                    {
+                        $match: {
+                            status: { $ne: "CLOSED" },
+                            totalShares: { $gt: 0 },
+                            ...dryFilter,
+                        },
+                    },
                     {
                         $group: {
                             _id: null,
@@ -253,7 +266,7 @@ export class MetricsService {
                     },
                 ]),
                 this.positionModel.aggregate([
-                    { $match: { status: "CLOSED" } },
+                    { $match: { status: "CLOSED", ...dryFilter } },
                     {
                         $group: {
                             _id: null,
@@ -278,7 +291,7 @@ export class MetricsService {
                     },
                 ]),
                 this.targetModel.countDocuments({ enabled: true }).exec(),
-                this.tradeModel.countDocuments({ status: "REJECTED" }).exec(),
+                this.tradeModel.countDocuments({ status: "REJECTED", ...dryFilter }).exec(),
                 this.configModel.findOne({ key: "singleton" }).lean().exec(),
             ]);
 
@@ -296,35 +309,86 @@ export class MetricsService {
             count: 0,
         };
 
-        const initialCapitalUsdc = Number(
-            configDoc?.simulatedBalanceUsdc ??
-                Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
-                1000.0
-        );
         const totalInvestedUsdc = Number(positionStats.totalInvested || 0);
         const realizedPnlUsdc = Number(closedStats.totalRealizedPnl || 0);
         const dailyRealizedPnlUsdc = Number(closedStats.dailyRealizedPnl || 0);
-        const storedPeak =
-            typeof configDoc?.peakRealizedPnlUsdc === "number" &&
-            Number.isFinite(configDoc.peakRealizedPnlUsdc)
-                ? configDoc.peakRealizedPnlUsdc
-                : undefined;
-        const peakRealizedPnlUsdc = Math.max(0, storedPeak ?? 0, realizedPnlUsdc);
-        if (
-            (storedPeak === undefined || peakRealizedPnlUsdc > storedPeak) &&
-            typeof this.configModel?.updateOne === "function"
-        ) {
-            await this.configModel
-                .updateOne({ key: "singleton" }, { $max: { peakRealizedPnlUsdc } })
-                .exec()
-                .catch((err: unknown) => {
-                    console.warn("[MetricsService] Échec mise à jour peakRealizedPnlUsdc:", err);
-                });
+
+        let initialCapitalUsdc: number;
+        let availableCashUsdc: number;
+        let peakRealizedPnlUsdc: number;
+
+        if (!isDryRun) {
+            const liveBalance =
+                typeof configDoc?.liveBalanceUsdc === "number" &&
+                Number.isFinite(configDoc.liveBalanceUsdc)
+                    ? configDoc.liveBalanceUsdc
+                    : 0;
+            availableCashUsdc = Math.max(0, liveBalance);
+
+            const storedLiveInitial =
+                typeof configDoc?.liveInitialCapitalUsdc === "number" &&
+                Number.isFinite(configDoc.liveInitialCapitalUsdc) &&
+                configDoc.liveInitialCapitalUsdc > 0
+                    ? configDoc.liveInitialCapitalUsdc
+                    : undefined;
+            initialCapitalUsdc =
+                storedLiveInitial ??
+                Math.round((availableCashUsdc + totalInvestedUsdc) * 100) / 100;
+
+            const storedLivePeak =
+                typeof configDoc?.livePeakRealizedPnlUsdc === "number" &&
+                Number.isFinite(configDoc.livePeakRealizedPnlUsdc)
+                    ? configDoc.livePeakRealizedPnlUsdc
+                    : undefined;
+            peakRealizedPnlUsdc = Math.max(0, storedLivePeak ?? 0, realizedPnlUsdc);
+            if (
+                (storedLivePeak === undefined || peakRealizedPnlUsdc > storedLivePeak) &&
+                typeof this.configModel?.updateOne === "function"
+            ) {
+                await this.configModel
+                    .updateOne(
+                        { key: "singleton" },
+                        { $max: { livePeakRealizedPnlUsdc: peakRealizedPnlUsdc } }
+                    )
+                    .exec()
+                    .catch((err: unknown) => {
+                        console.warn(
+                            "[MetricsService] Échec mise à jour livePeakRealizedPnlUsdc:",
+                            err
+                        );
+                    });
+            }
+        } else {
+            initialCapitalUsdc = Number(
+                configDoc?.simulatedBalanceUsdc ??
+                    Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
+                    1000.0
+            );
+            const storedPeak =
+                typeof configDoc?.peakRealizedPnlUsdc === "number" &&
+                Number.isFinite(configDoc.peakRealizedPnlUsdc)
+                    ? configDoc.peakRealizedPnlUsdc
+                    : undefined;
+            peakRealizedPnlUsdc = Math.max(0, storedPeak ?? 0, realizedPnlUsdc);
+            if (
+                (storedPeak === undefined || peakRealizedPnlUsdc > storedPeak) &&
+                typeof this.configModel?.updateOne === "function"
+            ) {
+                await this.configModel
+                    .updateOne({ key: "singleton" }, { $max: { peakRealizedPnlUsdc } })
+                    .exec()
+                    .catch((err: unknown) => {
+                        console.warn(
+                            "[MetricsService] Échec mise à jour peakRealizedPnlUsdc:",
+                            err
+                        );
+                    });
+            }
+            availableCashUsdc = Math.max(
+                0,
+                initialCapitalUsdc - totalInvestedUsdc + realizedPnlUsdc
+            );
         }
-        const availableCashUsdc = Math.max(
-            0,
-            initialCapitalUsdc - totalInvestedUsdc + realizedPnlUsdc
-        );
         const currentPositionsValueUsdc = Number(positionStats.totalCurrentValue || 0);
         const totalPortfolioValueUsdc = availableCashUsdc + currentPositionsValueUsdc;
 
@@ -349,6 +413,9 @@ export class MetricsService {
     }
 
     private async computePerformanceBaseData(): Promise<CachedPerformanceBase> {
+        const isDryRun = resolveEffectiveDryRun(this.eventsGateway);
+        const dryFilter = buildDryRunFilter(isDryRun);
+
         const [targets, trades, closedPositions, openPositions, configDoc, whaleTrades] =
             await Promise.all([
                 withOptionalSelect(this.targetModel.find({}), {
@@ -368,7 +435,7 @@ export class MetricsService {
                     .lean()
                     .exec(),
                 withOptionalSelect(
-                    this.tradeModel.find({ status: { $in: ["FILLED", "REJECTED"] } }),
+                    this.tradeModel.find({ status: { $in: ["FILLED", "REJECTED"] }, ...dryFilter }),
                     {
                         _id: 0,
                         tradeId: 1,
@@ -395,7 +462,7 @@ export class MetricsService {
                     .sort({ executedAt: 1 })
                     .lean()
                     .exec(),
-                withOptionalSelect(this.positionModel.find({ status: "CLOSED" }), {
+                withOptionalSelect(this.positionModel.find({ status: "CLOSED", ...dryFilter }), {
                     _id: 0,
                     conditionId: 1,
                     outcomeLabel: 1,
@@ -413,7 +480,11 @@ export class MetricsService {
                     .lean()
                     .exec(),
                 withOptionalSelect(
-                    this.positionModel.find({ status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } }),
+                    this.positionModel.find({
+                        status: { $ne: "CLOSED" },
+                        totalShares: { $gt: 0 },
+                        ...dryFilter,
+                    }),
                     {
                         _id: 0,
                         conditionId: 1,
@@ -431,7 +502,7 @@ export class MetricsService {
                     .exec(),
                 this.configModel.findOne({ key: "singleton" }).lean().exec(),
                 this.whaleTradeModel
-                    ? withOptionalSelect(this.whaleTradeModel.find({}), {
+                    ? withOptionalSelect(this.whaleTradeModel.find({ ...dryFilter }), {
                           _id: 0,
                           detectedTradeId: 1,
                           targetAddress: 1,
@@ -464,15 +535,26 @@ export class MetricsService {
                     : Promise.resolve([]),
             ]);
 
-        const initialCapital = Number(
-            configDoc?.simulatedBalanceUsdc ??
-                Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
-                1000.0
+        const openInvested = openPositions.reduce(
+            (sum, p) => sum + Number((p as { totalInvestedUsdc?: number }).totalInvestedUsdc || 0),
+            0
         );
+        const initialCapital = !isDryRun
+            ? Number(
+                  configDoc?.liveInitialCapitalUsdc && configDoc.liveInitialCapitalUsdc > 0
+                      ? configDoc.liveInitialCapitalUsdc
+                      : Number(configDoc?.liveBalanceUsdc || 0) + openInvested
+              )
+            : Number(
+                  configDoc?.simulatedBalanceUsdc ??
+                      Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
+                      1000.0
+              );
 
         const riskConfig: RiskConfig = {
             ...DEFAULT_RISK_CONFIG,
             ...(configDoc ? (configDoc as unknown as Partial<RiskConfig>) : {}),
+            dryRun: isDryRun,
             simulatedBalanceUsdc: initialCapital,
         };
 
@@ -488,6 +570,7 @@ export class MetricsService {
         });
 
         return {
+            isDryRun,
             rawPoints,
             targets: timelineTargets,
             initialCapital,
@@ -497,7 +580,12 @@ export class MetricsService {
 
     private async getCachedPerformanceBase(): Promise<CachedPerformanceBase> {
         const now = Date.now();
-        if (this.cachedPerformanceBase && this.cachedPerformanceBase.expiresAt > now) {
+        const isDryRun = resolveEffectiveDryRun(this.eventsGateway);
+        if (
+            this.cachedPerformanceBase &&
+            this.cachedPerformanceBase.isDryRun === isDryRun &&
+            this.cachedPerformanceBase.expiresAt > now
+        ) {
             return this.cachedPerformanceBase;
         }
         if (this.inFlightPerformanceBase) {
@@ -541,10 +629,11 @@ export class MetricsService {
         const timezone = resolveSafeTimeZone(query.tz);
         const dateFormat = GRANULARITY_DATE_FORMAT[granularity];
         const { page, limit, skip } = normalizePagination(query.page, query.limit, 20, 100);
+        const dryFilter = buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
 
         const [positionRows, tradeRows] = await Promise.all([
             this.positionModel.aggregate<PeriodPositionAggRow>([
-                { $match: { status: "CLOSED" } },
+                { $match: { status: "CLOSED", ...dryFilter } },
                 {
                     $addFields: {
                         effectiveTsMs: buildTimestampMsExpr("$closedAt", "$updatedAt"),
@@ -569,7 +658,7 @@ export class MetricsService {
                 },
             ]),
             this.tradeModel.aggregate<PeriodTradeAggRow>([
-                { $match: { status: "FILLED" } },
+                { $match: { status: "FILLED", ...dryFilter } },
                 {
                     $addFields: {
                         effectiveTsMs: buildTimestampMsExpr("$executedAt", "$executedAt"),

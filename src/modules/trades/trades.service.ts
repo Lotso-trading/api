@@ -3,6 +3,10 @@ import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
+import {
     buildPaginatedResponse,
     escapeRegex,
     normalizePagination,
@@ -91,10 +95,45 @@ export class TradesService {
         );
     }
 
+    async hasExecutedTrade(
+        detectedTradeId?: string,
+        transactionHash?: string,
+        isDryRun?: boolean
+    ): Promise<{ exists: boolean }> {
+        const orClauses: Record<string, unknown>[] = [];
+        if (detectedTradeId && detectedTradeId.trim().length > 0) {
+            orClauses.push({ detectedTradeId: detectedTradeId.trim() });
+        }
+        if (transactionHash && transactionHash.trim().length > 0) {
+            orClauses.push({ transactionHash: transactionHash.trim() });
+        }
+        if (orClauses.length === 0) {
+            return { exists: false };
+        }
+
+        const effectiveDryRun =
+            typeof isDryRun === "boolean" ? isDryRun : resolveEffectiveDryRun(this.eventsGateway);
+        const filter: Record<string, unknown> = {
+            $or: orClauses,
+            status: { $in: ["FILLED", "PENDING"] },
+            ...buildDryRunFilter(effectiveDryRun),
+        };
+
+        const count =
+            typeof this.tradeModel.countDocuments === "function"
+                ? await this.tradeModel.countDocuments(filter).exec()
+                : (await this.tradeModel.findOne(filter).lean().exec())
+                  ? 1
+                  : 0;
+
+        return { exists: count > 0 };
+    }
+
     async recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade> {
-        // Vérification anti-doublon
+        // Vérification anti-doublon isolée par mode d'exécution
         const existing = await this.tradeModel
             .findOne({
+                isDryRun: Boolean(trade.isDryRun),
                 $or: [
                     { tradeId: trade.id },
                     { detectedTradeId: trade.detectedTradeId },
@@ -170,11 +209,12 @@ export class TradesService {
     }
 
     async resetSimulation(): Promise<{ success: boolean; deletedTradesCount: number }> {
-        const deleteRes = await this.tradeModel.deleteMany({ isDryRun: true }).exec();
+        const simulationFilter = buildDryRunFilter(true);
+        const deleteRes = await this.tradeModel.deleteMany(simulationFilter).exec();
         if (this.whaleTradeModel && typeof this.whaleTradeModel.deleteMany === "function") {
-            await this.whaleTradeModel.deleteMany({ isDryRun: true }).exec();
+            await this.whaleTradeModel.deleteMany(simulationFilter).exec();
         }
-        await this.positionsService.clearPositions();
+        await this.positionsService.clearPositions(true);
         await this.targetModel
             .updateMany(
                 {},

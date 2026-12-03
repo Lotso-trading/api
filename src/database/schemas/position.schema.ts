@@ -79,14 +79,17 @@ export class PositionModel {
 
     @Prop({ required: true, index: true })
     updatedAt!: number;
+
+    @Prop({ required: false, default: false, index: true })
+    isDryRun?: boolean;
 }
 
 export const PositionSchema = SchemaFactory.createForClass(PositionModel);
 
-// Index composé unique partiel : garantit une seule position OPEN par (conditionId, assetAddress)
-// tout en autorisant une ré-entrée après une clôture (ex: WHALE_SELL).
+// Index composé unique partiel : garantit une seule position OPEN par (conditionId, assetAddress, isDryRun)
+// tout en autorisant une ré-entrée après une clôture (ex: WHALE_SELL) et l'isolation Live vs Dry-Run.
 PositionSchema.index(
-    { conditionId: 1, assetAddress: 1 },
+    { conditionId: 1, assetAddress: 1, isDryRun: 1 },
     { unique: true, partialFilterExpression: { status: "OPEN" } }
 );
 PositionSchema.index({ targetAddress: 1, updatedAt: -1 });

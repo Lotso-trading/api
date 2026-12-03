@@ -12,6 +12,21 @@ import { TradesService } from "./trades.service.ts";
 export class TradesController {
     constructor(private readonly tradesService: TradesService) {}
 
+    @Get("exists")
+    async hasExecutedTrade(
+        @Query("detectedTradeId") detectedTradeId?: string,
+        @Query("transactionHash") transactionHash?: string,
+        @Query("isDryRun") isDryRunParam?: string
+    ): Promise<{ exists: boolean }> {
+        const isDryRunFilter =
+            isDryRunParam === "false" ? false : isDryRunParam === "true" ? true : undefined;
+        return await this.tradesService.hasExecutedTrade(
+            detectedTradeId,
+            transactionHash,
+            isDryRunFilter
+        );
+    }
+
     @Get()
     async findAll(@Query(new ZodValidationPipe(TradesQuerySchema)) query: TradesQuery): Promise<{
         items: ExecutedTrade[];

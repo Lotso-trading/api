@@ -20,7 +20,8 @@ import type { WhaleTradeDocument } from "../src/database/schemas/whale-trade.sch
 import { BotConfigService } from "../src/modules/config/config.service.ts";
 import { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
 import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
-import type { PositionsService } from "../src/modules/positions/positions.service.ts";
+import type { DiscordNotifierService } from "../src/modules/notifications/discord-notifier.service.ts";
+import { PositionsService } from "../src/modules/positions/positions.service.ts";
 import { SystemService } from "../src/modules/system/system.service.ts";
 import { TargetsService } from "../src/modules/targets/targets.service.ts";
 import { TradesService } from "../src/modules/trades/trades.service.ts";
@@ -895,4 +896,147 @@ Deno.test("MetricsService - cache getPerformanceDashboard et invalide sur broadc
     gateway.broadcast("trade:created", { id: "tr_1" });
     await service.getPerformanceDashboard(q);
     assertEquals(tradeFindCalls, 2);
+});
+
+Deno.test("Mode Live vs Dry-Run - BotConfigService & MetricsService isolent liveBalanceUsdc (150 USDC) et données Live", async () => {
+    const configState: Record<string, unknown> = {
+        key: "singleton",
+        simulatedBalanceUsdc: 1000,
+        peakRealizedPnlUsdc: 420,
+        isBotRunning: true,
+    };
+
+    const capturedMatches: Record<string, unknown>[] = [];
+    const mockTradeModel = {
+        aggregate: (pipeline: Array<{ $match: Record<string, unknown> }>) => {
+            capturedMatches.push(pipeline[0]?.$match ?? {});
+            return Promise.resolve([{ totalVolume: 25, totalTrades: 2 }]);
+        },
+        countDocuments: (filter: Record<string, unknown>) => {
+            capturedMatches.push(filter);
+            return { exec: () => Promise.resolve(0) };
+        },
+    };
+    const mockPositionModel = {
+        aggregate: (pipeline: Array<{ $match: Record<string, unknown> }>) => {
+            const match = pipeline[0]?.$match ?? {};
+            capturedMatches.push(match);
+            if (match.status === "CLOSED") {
+                return Promise.resolve([
+                    {
+                        totalRealizedPnl: 12.5,
+                        dailyRealizedPnl: 12.5,
+                        totalSettledPayout: 32.5,
+                        count: 1,
+                    },
+                ]);
+            }
+            return Promise.resolve([
+                { totalInvested: 20, totalCurrentValue: 22, totalUnrealizedPnl: 2, count: 1 },
+            ]);
+        },
+    };
+    const mockTargetModel = {
+        countDocuments: () => ({ exec: () => Promise.resolve(1) }),
+    };
+    const mockConfigModel = {
+        findOne: () => ({
+            lean: () => ({ exec: () => Promise.resolve({ ...configState }) }),
+        }),
+        updateOne: (
+            _q: unknown,
+            update: { $set?: Record<string, unknown>; $max?: Record<string, unknown> }
+        ) => {
+            if (update.$set) Object.assign(configState, update.$set);
+            if (update.$max) {
+                for (const [k, v] of Object.entries(update.$max)) {
+                    const prev = Number(configState[k] ?? 0);
+                    const nextVal = Number(v);
+                    if (nextVal > prev) configState[k] = nextVal;
+                }
+            }
+            return { exec: () => Promise.resolve({ modifiedCount: 1 }) };
+        },
+    };
+
+    const gateway = new EventsGateway();
+    const metricsService = new MetricsService(
+        mockTradeModel as unknown as Model<TradeDocument>,
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        mockConfigModel as unknown as Model<ConfigDocument>,
+        gateway
+    );
+    const configService = new BotConfigService(
+        mockConfigModel as unknown as Model<ConfigDocument>,
+        gateway,
+        metricsService
+    );
+
+    // Heartbeat Live avec 150 USDC en Cash
+    await configService.recordHeartbeat("1.0.0 (build #7)", false, 150.0);
+    assertEquals(configState.liveBalanceUsdc, 150);
+    assertEquals(configState.liveInitialCapitalUsdc, 150);
+
+    // Dépôt suivant (solde passe à 130 après achat) : liveInitialCapitalUsdc reste 150
+    await configService.recordHeartbeat("1.0.0 (build #7)", false, 130.0);
+    assertEquals(configState.liveBalanceUsdc, 130);
+    assertEquals(configState.liveInitialCapitalUsdc, 150);
+
+    const liveMetrics = await metricsService.getMetrics();
+    assertEquals(liveMetrics.availableCashUsdc, 130);
+    assertEquals(liveMetrics.initialCapitalUsdc, 150);
+    assertEquals(liveMetrics.peakRealizedPnlUsdc, 12.5);
+    assertEquals(configState.peakRealizedPnlUsdc, 420); // Semi-prod / Dry-Run intact !
+    assertEquals(
+        capturedMatches.some((m) => m.isDryRun === false),
+        true
+    );
+});
+
+Deno.test("TradesService - hasExecutedTrade vérifie l'idempotence Live et resetSimulation préserve les données isDryRun=false", async () => {
+    const deletedTradeFilters: Record<string, unknown>[] = [];
+    const deletedPosFilters: Record<string, unknown>[] = [];
+    let countFilterCaptured: Record<string, unknown> = {};
+
+    const mockPositionModel = {
+        deleteMany: (filter: Record<string, unknown>) => {
+            deletedPosFilters.push(filter);
+            return Promise.resolve({ deletedCount: 3 });
+        },
+    };
+    const mockTargetModel = {
+        updateMany: () => ({ exec: () => Promise.resolve({ modifiedCount: 0 }) }),
+    };
+    const mockTradeModel = {
+        countDocuments: (filter: Record<string, unknown>) => {
+            countFilterCaptured = filter;
+            return { exec: () => Promise.resolve(1) };
+        },
+        deleteMany: (filter: Record<string, unknown>) => {
+            deletedTradeFilters.push(filter);
+            return { exec: () => Promise.resolve({ deletedCount: 5 }) };
+        },
+    };
+    const gateway = new EventsGateway();
+    const positionsService = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        gateway,
+        {} as unknown as DiscordNotifierService
+    );
+    const tradesService = new TradesService(
+        mockTradeModel as unknown as Model<TradeDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        positionsService,
+        gateway
+    );
+
+    const dup = await tradesService.hasExecutedTrade("det_1", "0xhash_1", false);
+    assertEquals(dup.exists, true);
+    assertEquals(countFilterCaptured.isDryRun, false);
+
+    await tradesService.resetSimulation();
+    assertEquals(deletedTradeFilters[0], { isDryRun: { $ne: false } });
+    assertEquals(deletedPosFilters[0], { isDryRun: { $ne: false } });
 });

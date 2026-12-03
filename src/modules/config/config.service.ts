@@ -64,9 +64,13 @@ export class BotConfigService {
         });
 
         this.eventsGateway.onBotDryRunChange?.(async (dryRun: boolean | null) => {
+            const changed = this.botRuntimeDryRun !== dryRun;
             this.botRuntimeDryRun = dryRun;
             const cfg = await this.getConfig();
             this.eventsGateway.broadcast("config:updated", cfg);
+            if (changed && typeof this.metricsService?.broadcastMetrics === "function") {
+                await this.metricsService.broadcastMetrics();
+            }
         });
     }
 
@@ -85,7 +89,12 @@ export class BotConfigService {
         return Deno.env.get("DRY_RUN") !== "false";
     }
 
-    async recordHeartbeat(version?: string, dryRun?: boolean): Promise<void> {
+    async recordHeartbeat(
+        version?: string,
+        dryRun?: boolean,
+        liveBalanceUsdc?: number
+    ): Promise<void> {
+        const previousDryRun = this.getEffectiveDryRun();
         this.setBotOnline(true);
         if (typeof version === "string" && version.trim()) {
             this.eventsGateway.setBotVersion(version);
@@ -94,8 +103,50 @@ export class BotConfigService {
             this.botRuntimeDryRun = dryRun;
             this.eventsGateway.setBotDryRun?.(dryRun);
         }
+
+        let liveBalanceUpdated = false;
+        if (
+            !this.getEffectiveDryRun() &&
+            typeof liveBalanceUsdc === "number" &&
+            Number.isFinite(liveBalanceUsdc) &&
+            liveBalanceUsdc >= 0 &&
+            typeof this.configModel?.updateOne === "function"
+        ) {
+            const roundedLive = Math.round(liveBalanceUsdc * 100) / 100;
+            const existingDoc =
+                typeof this.configModel?.findOne === "function"
+                    ? await this.configModel.findOne({ key: "singleton" }).lean().exec()
+                    : null;
+
+            const setPayload: Record<string, number> = {
+                liveBalanceUsdc: roundedLive,
+            };
+            const existingInitial =
+                typeof existingDoc?.liveInitialCapitalUsdc === "number"
+                    ? existingDoc.liveInitialCapitalUsdc
+                    : 0;
+            if (existingInitial <= 0 && roundedLive > 0) {
+                setPayload.liveInitialCapitalUsdc = roundedLive;
+            }
+
+            if (
+                existingDoc?.liveBalanceUsdc !== roundedLive ||
+                setPayload.liveInitialCapitalUsdc !== undefined
+            ) {
+                await this.configModel.updateOne({ key: "singleton" }, { $set: setPayload }).exec();
+                liveBalanceUpdated = true;
+            }
+        }
+
         const cfg = await this.getConfig();
         this.eventsGateway.broadcast("config:updated", cfg);
+
+        if (
+            (previousDryRun !== this.getEffectiveDryRun() || liveBalanceUpdated) &&
+            typeof this.metricsService?.broadcastMetrics === "function"
+        ) {
+            await this.metricsService.broadcastMetrics();
+        }
     }
 
     async recordShutdown(): Promise<void> {
@@ -231,6 +282,11 @@ export class BotConfigService {
         action: "DEPOSIT" | "WITHDRAW",
         amountUsdc: number
     ): Promise<{ success: boolean; simulatedBalanceUsdc: number; availableCashUsdc: number }> {
+        if (!this.getEffectiveDryRun()) {
+            throw new BadRequestException(
+                "L'ajustement du portefeuille virtuel est désactivé lorsque le bot fonctionne en mode LIVE réel."
+            );
+        }
         if (amountUsdc <= 0) {
             throw new BadRequestException("Le montant doit être strictement supérieur à zéro.");
         }

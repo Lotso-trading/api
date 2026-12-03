@@ -11,6 +11,10 @@ import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
+import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
 import {
     buildTimestampMsExpr,
@@ -40,6 +44,10 @@ export class PositionsService implements OnModuleInit {
         @Optional() metadataService?: PolymarketMetadataService
     ) {
         this.metadataService = metadataService ?? new PolymarketMetadataService();
+    }
+
+    private getDryRunFilter(): Record<string, unknown> {
+        return buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
     }
 
     onModuleInit(): void {
@@ -160,6 +168,7 @@ export class PositionsService implements OnModuleInit {
         const lookupFilter: Record<string, unknown> = {
             conditionId,
             status: { $ne: "CLOSED" },
+            ...(!dto.positionId ? this.getDryRunFilter() : {}),
         };
         if (dto.positionId) {
             lookupFilter.positionId = dto.positionId;
@@ -263,6 +272,7 @@ export class PositionsService implements OnModuleInit {
             .find({
                 status: { $ne: "CLOSED" },
                 totalShares: { $gt: 0 },
+                ...this.getDryRunFilter(),
             })
             .sort({ updatedAt: -1 })
             .lean()
@@ -274,7 +284,7 @@ export class PositionsService implements OnModuleInit {
 
     async findClosed(): Promise<OpenPosition[]> {
         const docs = await this.positionModel
-            .find({ status: "CLOSED" })
+            .find({ status: "CLOSED", ...this.getDryRunFilter() })
             .sort({ closedAt: -1, updatedAt: -1 })
             .limit(100)
             .lean()
@@ -285,7 +295,10 @@ export class PositionsService implements OnModuleInit {
     }
 
     async getClosedSummary(since?: number): Promise<ClosedPositionsTotals> {
-        const matchQuery: Record<string, unknown> = { status: "CLOSED" };
+        const matchQuery: Record<string, unknown> = {
+            status: "CLOSED",
+            ...this.getDryRunFilter(),
+        };
         if (since && since > 0) {
             const sinceMs = since < 100_000_000_000 ? since * 1000 : since;
             matchQuery.$expr = {
@@ -310,6 +323,7 @@ export class PositionsService implements OnModuleInit {
         const docs = await this.positionModel
             .find({
                 status: "CLOSED",
+                ...this.getDryRunFilter(),
                 closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
                 settledPayoutUsdc: { $gt: 0 },
                 $or: [
@@ -327,6 +341,7 @@ export class PositionsService implements OnModuleInit {
 
     async recordPositionRedeemed(conditionId: string, txHash: string): Promise<OpenPosition> {
         const now = Date.now();
+        const dryFilter = this.getDryRunFilter();
         let updated: Record<string, unknown> | null = null;
 
         if (typeof this.positionModel.updateMany === "function") {
@@ -334,6 +349,7 @@ export class PositionsService implements OnModuleInit {
                 {
                     conditionId,
                     status: "CLOSED",
+                    ...dryFilter,
                     closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
                     settledPayoutUsdc: { $gt: 0 },
                     $or: [
@@ -355,7 +371,7 @@ export class PositionsService implements OnModuleInit {
                 typeof this.positionModel.findOne === "function"
             ) {
                 const doc = await this.positionModel
-                    .findOne({ conditionId, status: "CLOSED", settleTxHash: txHash })
+                    .findOne({ conditionId, status: "CLOSED", settleTxHash: txHash, ...dryFilter })
                     .sort({ closedAt: -1, updatedAt: -1 })
                     .lean()
                     .exec();
@@ -366,7 +382,7 @@ export class PositionsService implements OnModuleInit {
         if (!updated && typeof this.positionModel.findOneAndUpdate === "function") {
             const doc = await this.positionModel
                 .findOneAndUpdate(
-                    { conditionId, status: "CLOSED" },
+                    { conditionId, status: "CLOSED", ...dryFilter },
                     {
                         $set: {
                             settleTxHash: txHash,
@@ -412,7 +428,10 @@ export class PositionsService implements OnModuleInit {
             100
         );
 
-        const matchQuery: Record<string, unknown> = { status: "CLOSED" };
+        const matchQuery: Record<string, unknown> = {
+            status: "CLOSED",
+            ...this.getDryRunFilter(),
+        };
         if (query.status === "WIN") {
             Object.assign(matchQuery, CLOSED_WIN_MATCH);
         } else if (query.status === "LOSS") {
@@ -480,6 +499,7 @@ export class PositionsService implements OnModuleInit {
             .findOne({
                 conditionId,
                 assetAddress: assetAddress.toLowerCase(),
+                ...this.getDryRunFilter(),
             })
             .lean()
             .exec();
@@ -497,10 +517,12 @@ export class PositionsService implements OnModuleInit {
         }
     ): Promise<OpenPosition> {
         const targetAssetAddress = (trade.assetAddress || trade.conditionId).toLowerCase();
+        const tradeIsDryRun = Boolean(trade.isDryRun);
         const existing = await this.positionModel.findOne({
             conditionId: trade.conditionId,
             assetAddress: targetAssetAddress,
             status: { $ne: "CLOSED" },
+            ...buildDryRunFilter(tradeIsDryRun),
         });
 
         let savedDoc: PositionDocument;
@@ -539,6 +561,7 @@ export class PositionsService implements OnModuleInit {
                 targetAddress: trade.targetAddress.toLowerCase(),
                 openedAt: trade.executedAt,
                 updatedAt: trade.executedAt,
+                isDryRun: tradeIsDryRun,
             });
             savedDoc = await newPos.save();
         } else {
@@ -590,6 +613,7 @@ export class PositionsService implements OnModuleInit {
         const query: Record<string, unknown> = {
             conditionId: trade.conditionId,
             status: { $ne: "CLOSED" },
+            ...buildDryRunFilter(Boolean(trade.isDryRun)),
         };
         if (trade.assetAddress) {
             query.assetAddress = trade.assetAddress.toLowerCase();
@@ -665,8 +689,9 @@ export class PositionsService implements OnModuleInit {
         return result;
     }
 
-    async clearPositions(): Promise<void> {
-        await this.positionModel.deleteMany({});
+    async clearPositions(onlyDryRun = true): Promise<void> {
+        const filter = onlyDryRun ? { isDryRun: { $ne: false } } : {};
+        await this.positionModel.deleteMany(filter);
         this.eventsGateway.broadcast("positions:cleared", {});
     }
 
@@ -706,6 +731,7 @@ export class PositionsService implements OnModuleInit {
             targetAddress: String(doc.targetAddress),
             openedAt: Number(doc.openedAt),
             updatedAt: Number(doc.updatedAt),
+            ...(doc.isDryRun !== undefined ? { isDryRun: Boolean(doc.isDryRun) } : {}),
         };
     }
 }

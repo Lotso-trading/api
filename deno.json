@@ -1,7 +1,7 @@
 {
     "name": "@lotso-trading/api",
     "version": "1.0.0",
-    "build": "8",
+    "build": "10",
     "exports": "./src/main.ts",
     "imports": {
         "@lotso-trading/shared": "../../packages/shared/src/index.ts",

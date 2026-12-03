@@ -103,6 +103,15 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
 
     @Prop({ required: false })
     peakRealizedPnlUsdc?: number;
+
+    @Prop({ required: false })
+    liveBalanceUsdc?: number;
+
+    @Prop({ required: false })
+    liveInitialCapitalUsdc?: number;
+
+    @Prop({ required: false })
+    livePeakRealizedPnlUsdc?: number;
 }
 
 export const ConfigSchema = SchemaFactory.createForClass(ConfigModel);
