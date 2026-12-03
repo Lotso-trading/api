@@ -1,5 +1,7 @@
 import {
     DEFAULT_RISK_CONFIG,
+    type PerformanceDashboardQueryParsed,
+    type PerformanceDashboardResponse,
     type PeriodGranularity,
     type PeriodSummaryItem,
     type PeriodSummaryQueryParsed,
@@ -10,6 +12,10 @@ import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
+import {
+    buildPerformanceDashboard,
+    downsamplePerformancePoints,
+} from "../../common/utils/performance-downsampler.util.ts";
 import {
     buildPerformanceTimeline,
     type PerformanceEventKind,
@@ -155,8 +161,36 @@ interface PeriodTradeAggRow {
     tradesCount: number;
 }
 
+const CACHE_INVALIDATING_EVENTS = new Set([
+    "trade:created",
+    "whale-trade:created",
+    "position:closed",
+    "positions:cleared",
+    "simulation:reset",
+    "config:updated",
+]);
+
+interface CachedPerformanceBase {
+    readonly rawPoints: PerformancePoint[];
+    readonly targets: TimelineTargetDoc[];
+    readonly initialCapital: number;
+    readonly expiresAt: number;
+}
+
+function withOptionalSelect<T>(query: T, projection: Record<string, 0 | 1>): T {
+    const candidate = query as { select?: (p: Record<string, 0 | 1>) => T };
+    if (typeof candidate?.select === "function") {
+        return candidate.select(projection);
+    }
+    return query;
+}
+
 @Injectable()
 export class MetricsService {
+    private cachedPerformanceBase: CachedPerformanceBase | null = null;
+    private inFlightPerformanceBase: Promise<CachedPerformanceBase> | null = null;
+    private readonly performanceCacheTtlMs = 30_000;
+
     constructor(
         @InjectModel(TradeModel.name)
         private readonly tradeModel: Model<TradeDocument>,
@@ -170,7 +204,19 @@ export class MetricsService {
         @Optional()
         @InjectModel(WhaleTradeModel.name)
         private readonly whaleTradeModel?: Model<WhaleTradeDocument>
-    ) {}
+    ) {
+        if (typeof this.eventsGateway?.onBroadcast === "function") {
+            this.eventsGateway.onBroadcast((evt: string) => {
+                if (CACHE_INVALIDATING_EVENTS.has(evt)) {
+                    this.invalidatePerformanceCache();
+                }
+            });
+        }
+    }
+
+    invalidatePerformanceCache(): void {
+        this.cachedPerformanceBase = null;
+    }
 
     async broadcastMetrics(): Promise<GlobalMetrics> {
         const metrics = await this.getMetrics();
@@ -302,23 +348,119 @@ export class MetricsService {
         };
     }
 
-    async getPerformanceHistory(): Promise<PerformancePoint[]> {
+    private async computePerformanceBaseData(): Promise<CachedPerformanceBase> {
         const [targets, trades, closedPositions, openPositions, configDoc, whaleTrades] =
             await Promise.all([
-                this.targetModel.find({}).lean().exec(),
-                this.tradeModel
-                    .find({ status: { $in: ["FILLED", "REJECTED"] } })
+                withOptionalSelect(this.targetModel.find({}), {
+                    _id: 0,
+                    address: 1,
+                    alias: 1,
+                    weightMultiplier: 1,
+                    maxUsdcPerTrade: 1,
+                    sizingModeOverride: 1,
+                    fixedAmountUsdc: 1,
+                    maxExposureUsdc: 1,
+                    minWhaleTradeUsdc: 1,
+                    copySellOrders: 1,
+                    minPrice: 1,
+                    maxPrice: 1,
+                })
+                    .lean()
+                    .exec(),
+                withOptionalSelect(
+                    this.tradeModel.find({ status: { $in: ["FILLED", "REJECTED"] } }),
+                    {
+                        _id: 0,
+                        tradeId: 1,
+                        detectedTradeId: 1,
+                        targetAddress: 1,
+                        conditionId: 1,
+                        outcomeLabel: 1,
+                        marketQuestion: 1,
+                        side: 1,
+                        executedPrice: 1,
+                        targetPrice: 1,
+                        shares: 1,
+                        costUsdc: 1,
+                        status: 1,
+                        rejectionReason: 1,
+                        rejectionCategory: 1,
+                        whaleShares: 1,
+                        whaleSizeUsdc: 1,
+                        intendedOrderUsdc: 1,
+                        intendedShares: 1,
+                        executedAt: 1,
+                    }
+                )
                     .sort({ executedAt: 1 })
                     .lean()
                     .exec(),
-                this.positionModel.find({ status: "CLOSED" }).lean().exec(),
-                this.positionModel
-                    .find({ status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } })
+                withOptionalSelect(this.positionModel.find({ status: "CLOSED" }), {
+                    _id: 0,
+                    conditionId: 1,
+                    outcomeLabel: 1,
+                    marketQuestion: 1,
+                    targetAddress: 1,
+                    status: 1,
+                    closeReason: 1,
+                    totalShares: 1,
+                    totalInvestedUsdc: 1,
+                    settledPayoutUsdc: 1,
+                    realizedPnlUsdc: 1,
+                    closedAt: 1,
+                    updatedAt: 1,
+                })
+                    .lean()
+                    .exec(),
+                withOptionalSelect(
+                    this.positionModel.find({ status: { $ne: "CLOSED" }, totalShares: { $gt: 0 } }),
+                    {
+                        _id: 0,
+                        conditionId: 1,
+                        outcomeLabel: 1,
+                        marketQuestion: 1,
+                        targetAddress: 1,
+                        status: 1,
+                        totalShares: 1,
+                        totalInvestedUsdc: 1,
+                        currentMarketPrice: 1,
+                        currentMarketValueUsdc: 1,
+                    }
+                )
                     .lean()
                     .exec(),
                 this.configModel.findOne({ key: "singleton" }).lean().exec(),
                 this.whaleTradeModel
-                    ? this.whaleTradeModel.find({}).sort({ detectedAt: 1 }).lean().exec()
+                    ? withOptionalSelect(this.whaleTradeModel.find({}), {
+                          _id: 0,
+                          detectedTradeId: 1,
+                          targetAddress: 1,
+                          conditionId: 1,
+                          marketQuestion: 1,
+                          outcomeLabel: 1,
+                          side: 1,
+                          price: 1,
+                          sizeShares: 1,
+                          sizeUsdc: 1,
+                          detectedAt: 1,
+                          botAction: 1,
+                          botTradeId: 1,
+                          botCostUsdc: 1,
+                          botShares: 1,
+                          botExecutedPrice: 1,
+                          rejectionReason: 1,
+                          rejectionCategory: 1,
+                          intendedOrderUsdc: 1,
+                          intendedShares: 1,
+                          intendedPrice: 1,
+                          resolutionStatus: 1,
+                          payoutPricePerShare: 1,
+                          currentMarketPrice: 1,
+                          resolvedAt: 1,
+                      })
+                          .sort({ detectedAt: 1 })
+                          .lean()
+                          .exec()
                     : Promise.resolve([]),
             ]);
 
@@ -334,14 +476,63 @@ export class MetricsService {
             simulatedBalanceUsdc: initialCapital,
         };
 
-        return buildPerformanceTimeline({
-            targets: targets as unknown as readonly TimelineTargetDoc[],
+        const timelineTargets = targets as unknown as TimelineTargetDoc[];
+        const rawPoints = buildPerformanceTimeline({
+            targets: timelineTargets,
             trades: trades as unknown as readonly TimelineTradeDoc[],
             closedPositions: closedPositions as unknown as readonly TimelinePositionDoc[],
             openPositions: openPositions as unknown as readonly TimelinePositionDoc[],
             whaleTrades: whaleTrades as unknown as readonly TimelineWhaleTradeDoc[],
             initialCapital,
             riskConfig,
+        });
+
+        return {
+            rawPoints,
+            targets: timelineTargets,
+            initialCapital,
+            expiresAt: Date.now() + this.performanceCacheTtlMs,
+        };
+    }
+
+    private async getCachedPerformanceBase(): Promise<CachedPerformanceBase> {
+        const now = Date.now();
+        if (this.cachedPerformanceBase && this.cachedPerformanceBase.expiresAt > now) {
+            return this.cachedPerformanceBase;
+        }
+        if (this.inFlightPerformanceBase) {
+            return await this.inFlightPerformanceBase;
+        }
+        this.inFlightPerformanceBase = this.computePerformanceBaseData()
+            .then((data) => {
+                this.cachedPerformanceBase = data;
+                return data;
+            })
+            .finally(() => {
+                this.inFlightPerformanceBase = null;
+            });
+        return await this.inFlightPerformanceBase;
+    }
+
+    async getPerformanceHistory(): Promise<PerformancePoint[]> {
+        const base = await this.computePerformanceBaseData();
+        return base.rawPoints;
+    }
+
+    async getPerformanceHistoryDownsampled(maxPoints = 300): Promise<PerformancePoint[]> {
+        const base = await this.getCachedPerformanceBase();
+        return downsamplePerformancePoints(base.rawPoints, maxPoints);
+    }
+
+    async getPerformanceDashboard(
+        query: PerformanceDashboardQueryParsed
+    ): Promise<PerformanceDashboardResponse> {
+        const base = await this.getCachedPerformanceBase();
+        return buildPerformanceDashboard({
+            rawPoints: base.rawPoints,
+            targets: base.targets,
+            query,
+            initialCapital: base.initialCapital,
         });
     }
 

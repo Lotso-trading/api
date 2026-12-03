@@ -10,8 +10,13 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private readonly botPresenceListeners = new Set<(isOnline: boolean) => void>();
     private readonly botVersionListeners = new Set<(version: string | null) => void>();
     private readonly botDryRunListeners = new Set<(dryRun: boolean | null) => void>();
+    private readonly broadcastListeners = new Set<(event: string) => void>();
     private botVersion: string | null = null;
     private botDryRun: boolean | null = null;
+
+    onBroadcast(listener: (event: string) => void): void {
+        this.broadcastListeners.add(listener);
+    }
 
     onBotPresenceChange(listener: (isOnline: boolean) => void): void {
         this.botPresenceListeners.add(listener);
@@ -165,6 +170,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     }
 
     broadcast(event: string, payload: unknown): void {
+        for (const listener of this.broadcastListeners) {
+            listener(event);
+        }
         if (!this.wss) return;
         const message = JSON.stringify({ event, data: payload, timestamp: Date.now() });
         for (const client of this.wss.clients) {

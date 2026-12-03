@@ -1,6 +1,7 @@
 import "reflect-metadata";
 import { assertEquals, assertMatch } from "jsr:@std/assert";
 import type { Model } from "mongoose";
+import { buildPerformanceDashboard } from "../src/common/utils/performance-downsampler.util.ts";
 import { buildPerformanceTimeline } from "../src/common/utils/performance-history.util.ts";
 import {
     CLOSED_CANCELLED_EXPR,
@@ -17,7 +18,7 @@ import type { TargetDocument } from "../src/database/schemas/target.schema.ts";
 import type { TradeDocument } from "../src/database/schemas/trade.schema.ts";
 import type { WhaleTradeDocument } from "../src/database/schemas/whale-trade.schema.ts";
 import { BotConfigService } from "../src/modules/config/config.service.ts";
-import type { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
+import { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
 import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
 import type { PositionsService } from "../src/modules/positions/positions.service.ts";
 import { SystemService } from "../src/modules/system/system.service.ts";
@@ -755,4 +756,143 @@ Deno.test("buildPerformanceTimeline - suit trades baleines, rejets résolus (gai
     assertEquals(last?.whaleCumulativePnlUsdc, 1200);
     assertEquals(last?.whaleCumulativeInvestedUsdc, 1800);
     assertEquals(last?.myCumulativePnlUsdc, 10);
+});
+
+Deno.test("buildPerformanceDashboard - échantillonne 3000+ points en <= 120 points tout en gardant 100% des totaux", () => {
+    const baseTs = 1700000000000;
+    const targets = [
+        { address: "0x1111111111111111111111111111111111111111", alias: "Alpha" },
+        { address: "0x2222222222222222222222222222222222222222", alias: "Beta" },
+    ];
+    const rawPoints: Array<{
+        timestamp: number;
+        eventKind: "REJECTED" | "REPLICATED" | "BOT_CLOSE" | "REJECTION_OUTCOME";
+        detectedTradeId?: string;
+        tradeId?: string;
+        side?: "BUY" | "SELL";
+        costUsdc?: number;
+        targetAddress: string;
+        targetAlias: string;
+        rejectionCategory?: "CAPITAL_BALANCE" | "SLIPPAGE";
+        intendedOrderUsdc?: number;
+        resolutionStatus?: "RESOLVED_WIN" | "RESOLVED_LOSS";
+        potentialPnlUsdc?: number;
+        potentialPnlDeltaUsdc?: number;
+        botPnlDeltaUsdc?: number;
+        botInvestedDeltaUsdc?: number;
+        whaleInvestedDeltaUsdc?: number;
+        whaleSizeUsdc?: number;
+        myCumulativePnlUsdc: number;
+        botCumulativeInvestedUsdc: number;
+        portfolioValueUsdc: number;
+        whaleCumulativeUsdc: number;
+        whaleCumulativePnlUsdc: number;
+        whaleCumulativeInvestedUsdc: number;
+    }> = [];
+
+    // 3000 rejets sur Alpha + 10 ordres répliqués sur Beta
+    for (let i = 0; i < 3000; i++) {
+        rawPoints.push({
+            timestamp: baseTs + i * 1000,
+            eventKind: "REJECTED",
+            detectedTradeId: `r_${i}`,
+            side: "BUY",
+            targetAddress: "0x1111111111111111111111111111111111111111",
+            targetAlias: "Alpha",
+            rejectionCategory: i % 2 === 0 ? "CAPITAL_BALANCE" : "SLIPPAGE",
+            intendedOrderUsdc: 10,
+            resolutionStatus: i < 100 ? "RESOLVED_WIN" : "RESOLVED_LOSS",
+            potentialPnlUsdc: i < 100 ? 10 : -10,
+            whaleSizeUsdc: 100,
+            whaleInvestedDeltaUsdc: 100,
+            myCumulativePnlUsdc: 0,
+            botCumulativeInvestedUsdc: 0,
+            portfolioValueUsdc: 1000,
+            whaleCumulativeUsdc: (i + 1) * 100,
+            whaleCumulativePnlUsdc: 0,
+            whaleCumulativeInvestedUsdc: (i + 1) * 100,
+        });
+    }
+
+    for (let j = 0; j < 10; j++) {
+        rawPoints.push({
+            timestamp: baseTs + 4_000_000 + j * 1000,
+            eventKind: "REPLICATED",
+            tradeId: `b_${j}`,
+            side: "BUY",
+            costUsdc: 20,
+            targetAddress: "0x2222222222222222222222222222222222222222",
+            targetAlias: "Beta",
+            botInvestedDeltaUsdc: 20,
+            whaleInvestedDeltaUsdc: 200,
+            whaleSizeUsdc: 200,
+            myCumulativePnlUsdc: 50,
+            botCumulativeInvestedUsdc: (j + 1) * 20,
+            portfolioValueUsdc: 1050,
+            whaleCumulativeUsdc: 300_000 + (j + 1) * 200,
+            whaleCumulativePnlUsdc: 0,
+            whaleCumulativeInvestedUsdc: 300_000 + (j + 1) * 200,
+        });
+    }
+
+    const res = buildPerformanceDashboard({
+        rawPoints,
+        targets,
+        initialCapital: 1000,
+        nowMs: baseTs + 5_000_000,
+        query: {
+            period: "ALL",
+            targetAddress: "ALL",
+            maxPoints: 120,
+            maxMarkers: 40,
+        },
+    });
+
+    assertEquals(res.totalRawPoints, 3010);
+    assertEquals(res.series.length <= 120, true);
+    assertEquals(res.markers.length <= 40, true);
+    assertEquals(res.rejectionSummary.totalCount, 3000);
+    assertEquals(res.rejectionSummary.missedGainsUsdc, 1000); // 100 * +10
+    assertEquals(res.rejectionSummary.avoidedLossesUsdc, 29000); // 2900 * 10
+    assertEquals(res.whaleBreakdown.length, 2);
+});
+
+Deno.test("MetricsService - cache getPerformanceDashboard et invalide sur broadcast WebSocket", async () => {
+    let tradeFindCalls = 0;
+    const mockTargetModel = {
+        find: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }),
+    };
+    const mockTradeModel = {
+        find: () => {
+            tradeFindCalls++;
+            return { sort: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }) };
+        },
+    };
+    const mockPositionModel = {
+        find: () => ({ lean: () => ({ exec: () => Promise.resolve([]) }) }),
+    };
+    const mockConfigModel = {
+        findOne: () => ({
+            lean: () => ({ exec: () => Promise.resolve({ simulatedBalanceUsdc: 1000 }) }),
+        }),
+    };
+
+    const gateway = new EventsGateway();
+    const service = new MetricsService(
+        mockTradeModel as unknown as Model<TradeDocument>,
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        mockConfigModel as unknown as Model<ConfigDocument>,
+        gateway
+    );
+
+    const q = { period: "ALL" as const, targetAddress: "ALL", maxPoints: 120, maxMarkers: 40 };
+    await service.getPerformanceDashboard(q);
+    await service.getPerformanceDashboard({ ...q, period: "24H" });
+    assertEquals(tradeFindCalls, 1);
+
+    // L'événement trade:created invalide le cache
+    gateway.broadcast("trade:created", { id: "tr_1" });
+    await service.getPerformanceDashboard(q);
+    assertEquals(tradeFindCalls, 2);
 });

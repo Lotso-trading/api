@@ -1,4 +1,7 @@
 import {
+    type PerformanceDashboardQueryParsed,
+    PerformanceDashboardQuerySchema,
+    type PerformanceDashboardResponse,
     type PeriodSummaryQueryParsed,
     PeriodSummaryQuerySchema,
     type PeriodSummaryResponse,
@@ -18,8 +21,27 @@ export class MetricsController {
     }
 
     @Get("performance-history")
-    async getPerformanceHistory(): Promise<PerformancePoint[]> {
-        return await this.metricsService.getPerformanceHistory();
+    async getPerformanceHistory(
+        @Query("raw") raw?: string,
+        @Query("limit") rawLimit?: string
+    ): Promise<PerformancePoint[]> {
+        if (raw === "true") {
+            return await this.metricsService.getPerformanceHistory();
+        }
+        const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : 300;
+        const limit =
+            Number.isFinite(parsedLimit) && parsedLimit >= 20
+                ? Math.min(1000, Math.floor(parsedLimit))
+                : 300;
+        return await this.metricsService.getPerformanceHistoryDownsampled(limit);
+    }
+
+    @Get("performance-dashboard")
+    async getPerformanceDashboard(
+        @Query(new ZodValidationPipe(PerformanceDashboardQuerySchema))
+        query: PerformanceDashboardQueryParsed
+    ): Promise<PerformanceDashboardResponse> {
+        return await this.metricsService.getPerformanceDashboard(query);
     }
 
     @Get("period-summary")
