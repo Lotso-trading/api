@@ -5,33 +5,42 @@ import {
     type WhaleTradeRecord,
     WhaleTradeSchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Post, Query, UsePipes } from "@nestjs/common";
+import { Body, Controller, Get, Post, Query } from "@nestjs/common";
+import { z } from "zod";
+import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { WhaleTradesService } from "./whale-trades.service.ts";
+
+export const UnresolvedMarketsQuerySchema = z.object({
+    limit: z.coerce.number().int().min(1).max(100).default(30),
+});
+export type UnresolvedMarketsQuery = z.infer<typeof UnresolvedMarketsQuerySchema>;
 
 @Controller("whale-trades")
 export class WhaleTradesController {
     constructor(private readonly whaleTradesService: WhaleTradesService) {}
 
+    @AllowedRoles("bot")
     @Post()
-    @UsePipes(new ZodValidationPipe(WhaleTradeSchema))
-    async recordWhaleTrade(@Body() dto: WhaleTradeRecord): Promise<WhaleTradeRecord> {
+    async recordWhaleTrade(
+        @Body(new ZodValidationPipe(WhaleTradeSchema)) dto: WhaleTradeRecord
+    ): Promise<WhaleTradeRecord> {
         return await this.whaleTradesService.recordWhaleTrade(dto);
     }
 
+    @AllowedRoles("dashboard", "bot")
     @Get("unresolved-markets")
     async getUnresolvedMarkets(
-        @Query("limit") rawLimit?: string
+        @Query(new ZodValidationPipe(UnresolvedMarketsQuerySchema)) query: UnresolvedMarketsQuery
     ): Promise<UnresolvedWhaleTradeMarket[]> {
-        const parsed = rawLimit !== undefined ? Number(rawLimit) : 30;
-        const limit = Number.isFinite(parsed) && parsed > 0 ? Math.min(100, parsed) : 30;
-        return await this.whaleTradesService.findUnresolvedMarkets(limit);
+        return await this.whaleTradesService.findUnresolvedMarkets(query.limit);
     }
 
+    @AllowedRoles("bot")
     @Post("resolutions")
-    @UsePipes(new ZodValidationPipe(BatchWhaleTradeResolutionsInputSchema))
     async syncResolutions(
-        @Body() body: BatchWhaleTradeResolutionsInput
+        @Body(new ZodValidationPipe(BatchWhaleTradeResolutionsInputSchema))
+        body: BatchWhaleTradeResolutionsInput
     ): Promise<{ updatedCount: number }> {
         return await this.whaleTradesService.syncResolutions(body);
     }

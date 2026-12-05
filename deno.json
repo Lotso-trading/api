@@ -7,7 +7,7 @@
         "@lotso-trading/shared": "npm:@lotso-trading/shared@1.0.0-develop.17",
         "@nestjs/common": "npm:@nestjs/common@^12.6.3",
         "@nestjs/core": "npm:@nestjs/core@^12.6.3",
-        "@nestjs/platform-express": "npm:@nestjs/platform-express@^12.6.3",
+        "@nestjs/platform-fastify": "npm:@nestjs/platform-fastify@^12.6.3",
         "@nestjs/mongoose": "npm:@nestjs/mongoose@^12.0.2",
         "mongoose": "npm:mongoose@^9.13.2",
         "reflect-metadata": "npm:reflect-metadata@^0.2.2",
@@ -24,9 +24,9 @@
         "emitDecoratorMetadata": true
     },
     "tasks": {
-        "dev": "deno run -A --unsafe-proto --watch src/main.ts",
-        "start": "deno run -A --unsafe-proto src/main.ts",
-        "test": "deno test -A --unsafe-proto tests/",
+        "dev": "deno run --allow-env --allow-read=.,../.. --allow-net --allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir --unsafe-proto --watch src/main.ts",
+        "start": "deno run --allow-env --allow-read=.,../.. --allow-net --allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir --unsafe-proto src/main.ts",
+        "test": "deno test --allow-env --allow-read=.,../.. --allow-net --allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir --unsafe-proto tests/",
         "lint": "deno run -A npm:@biomejs/biome check .",
         "format": "deno run -A npm:@biomejs/biome format --write .",
         "check": "deno check src/main.ts"

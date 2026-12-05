@@ -50,11 +50,17 @@ async function postToDiscord(url: string, payload: unknown): Promise<boolean> {
 
 export async function run(): Promise<void> {
     const webhookUrl =
-        getEnv("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL") ||
-        getEnv("DISCORD_SELL_WEBHOOK_URL") ||
-        "https://discord.com/api/webhooks/1569215560301150221/OFRUZXn5CH8ec2i9GVphi6PMIZQfJs9WagHThPdUXIt-kehRpz0hyYG52OFCrI6tSNx5";
+        getEnv("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL") || getEnv("DISCORD_SELL_WEBHOOK_URL");
+    if (!webhookUrl) {
+        console.error(
+            "❌ Variable manquante : définissez DISCORD_CLOSED_POSITIONS_WEBHOOK_URL ou DISCORD_SELL_WEBHOOK_URL."
+        );
+        Deno.exit(1);
+    }
 
     const apiUrl = getEnv("API_URL", "http://localhost:3000/api");
+    const botApiKey = getEnv("BOT_INTERNAL_API_KEY");
+    const apiHeaders: HeadersInit = botApiKey ? { "x-bot-api-key": botApiKey } : {};
 
     console.log("==================================================");
     console.log("🚀 Envoi des Positions Clôturées sur Discord");
@@ -65,7 +71,10 @@ export async function run(): Promise<void> {
     // 1. Récupération des cibles pour obtenir les alias
     const targetMap = new Map<string, string>();
     try {
-        const targetRes = await fetch(`${apiUrl}/targets`, { signal: AbortSignal.timeout(4000) });
+        const targetRes = await fetch(`${apiUrl}/targets`, {
+            headers: apiHeaders,
+            signal: AbortSignal.timeout(4000),
+        });
         if (targetRes.ok) {
             const targetData = (await targetRes.json()) as {
                 success: boolean;
@@ -82,7 +91,10 @@ export async function run(): Promise<void> {
     }
 
     // 2. Récupération des positions clôturées
-    const posRes = await fetch(`${apiUrl}/positions/closed`, { signal: AbortSignal.timeout(5000) });
+    const posRes = await fetch(`${apiUrl}/positions/closed`, {
+        headers: apiHeaders,
+        signal: AbortSignal.timeout(5000),
+    });
     if (!posRes.ok) {
         console.error(`❌ Échec de récupération des positions clôturées : HTTP ${posRes.status}`);
         Deno.exit(1);

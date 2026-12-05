@@ -7,35 +7,40 @@ import {
     type PeriodSummaryResponse,
 } from "@lotso-trading/shared";
 import { Controller, Get, Query } from "@nestjs/common";
+import { z } from "zod";
+import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import type { GlobalMetrics, PerformancePoint } from "./metrics.service.ts";
 import { MetricsService } from "./metrics.service.ts";
+
+export const PerformanceHistoryQuerySchema = z.object({
+    raw: z.enum(["true", "false"]).optional(),
+    limit: z.coerce.number().int().min(20).max(1000).default(300),
+});
+export type PerformanceHistoryQuery = z.infer<typeof PerformanceHistoryQuerySchema>;
 
 @Controller("metrics")
 export class MetricsController {
     constructor(private readonly metricsService: MetricsService) {}
 
+    @AllowedRoles("dashboard", "bot")
     @Get()
     async getMetrics(): Promise<GlobalMetrics> {
         return await this.metricsService.getMetrics();
     }
 
+    @AllowedRoles("dashboard", "bot")
     @Get("performance-history")
     async getPerformanceHistory(
-        @Query("raw") raw?: string,
-        @Query("limit") rawLimit?: string
+        @Query(new ZodValidationPipe(PerformanceHistoryQuerySchema)) query: PerformanceHistoryQuery
     ): Promise<PerformancePoint[]> {
-        if (raw === "true") {
+        if (query.raw === "true") {
             return await this.metricsService.getPerformanceHistory();
         }
-        const parsedLimit = rawLimit !== undefined ? Number(rawLimit) : 300;
-        const limit =
-            Number.isFinite(parsedLimit) && parsedLimit >= 20
-                ? Math.min(1000, Math.floor(parsedLimit))
-                : 300;
-        return await this.metricsService.getPerformanceHistoryDownsampled(limit);
+        return await this.metricsService.getPerformanceHistoryDownsampled(query.limit);
     }
 
+    @AllowedRoles("dashboard", "bot")
     @Get("performance-dashboard")
     async getPerformanceDashboard(
         @Query(new ZodValidationPipe(PerformanceDashboardQuerySchema))
@@ -44,6 +49,7 @@ export class MetricsController {
         return await this.metricsService.getPerformanceDashboard(query);
     }
 
+    @AllowedRoles("dashboard", "bot")
     @Get("period-summary")
     async getPeriodSummary(
         @Query(new ZodValidationPipe(PeriodSummaryQuerySchema)) query: PeriodSummaryQueryParsed

@@ -1,5 +1,8 @@
 import { Module } from "@nestjs/common";
+import { APP_GUARD } from "@nestjs/core";
+import { AuthGuard } from "./common/guards/auth.guard.ts";
 import { DatabaseModule } from "./database/database.module.ts";
+import { AuthModule } from "./modules/auth/auth.module.ts";
 import { ConfigModule } from "./modules/config/config.module.ts";
 import { EventsModule } from "./modules/gateway/events.module.ts";
 import { MetricsModule } from "./modules/metrics/metrics.module.ts";
@@ -13,6 +16,7 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
 @Module({
     imports: [
         DatabaseModule,
+        AuthModule,
         NotificationsModule,
         EventsModule,
         SystemModule,
@@ -22,6 +26,12 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
         PositionsModule,
         ConfigModule,
         MetricsModule,
+    ],
+    providers: [
+        {
+            provide: APP_GUARD,
+            useClass: AuthGuard,
+        },
     ],
 })
 export class AppModule {}

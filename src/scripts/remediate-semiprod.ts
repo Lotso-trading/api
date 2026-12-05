@@ -6,7 +6,7 @@
  *   deno run -A services/api/src/scripts/remediate-semiprod.ts --apply    # Applique les modifications
  *
  * Variables d'environnement :
- *   MONGODB_URI : URI MongoDB cible (défaut : .env ou mongodb://root:example@127.0.0.1:27017/polymarket_copy?authSource=admin)
+ *   MONGODB_URI : URI MongoDB cible (obligatoire, sans mot de passe par défaut)
  */
 
 import mongoose from "mongoose";
@@ -172,10 +172,12 @@ async function fetchGammaMarket(conditionId: string): Promise<{
 export async function runRemediation(): Promise<void> {
     const applyMode = Deno.args.includes("--apply");
     const skipSpamPurge = Deno.args.includes("--skip-spam-purge");
-    const mongoUri = getEnv(
-        "MONGODB_URI",
-        "mongodb://root:example@127.0.0.1:27017/polymarket_copy?authSource=admin"
-    );
+    const mongoUri = getEnv("MONGODB_URI");
+    if (!mongoUri) {
+        throw new Error(
+            "Variable d'environnement MONGODB_URI manquante (définissez-la dans l'environnement ou .env)."
+        );
+    }
 
     console.log("=================================================================");
     console.log(
