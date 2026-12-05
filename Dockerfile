@@ -6,16 +6,14 @@ ENV DENO_DIR=/deno-dir
 WORKDIR /app
 
 # Copie exclusive des composants requis pour l'API
-COPY --chown=deno:deno packages/shared/ packages/shared/
-COPY --chown=deno:deno services/api/ services/api/
+COPY packages/shared/ packages/shared/
+COPY services/api/ services/api/
 
-RUN mkdir -p /deno-dir /home/deno && chown -R deno:deno /app /deno-dir /home/deno
-
-USER deno
 WORKDIR /app/services/api
 
-# Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers)
-RUN --mount=type=secret,id=github_token,uid=1000,gid=1000 \
+# Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers),
+# puis attribution des droits à l'utilisateur non-root `deno` pour l'exécution.
+RUN --mount=type=secret,id=github_token \
     sh -ec ' \
         trap "rm -f \"$HOME/.npmrc\"" EXIT; \
         TOKEN="$(tr -d "\r\n" < /run/secrets/github_token 2>/dev/null || true)"; \
@@ -24,8 +22,12 @@ RUN --mount=type=secret,id=github_token,uid=1000,gid=1000 \
             exit 1; \
         fi; \
         printf "@lotso-trading:registry=https://npm.pkg.github.com/\n//npm.pkg.github.com/:_authToken=%s\n" "$TOKEN" > "$HOME/.npmrc"; \
-        deno cache --min-dep-age=0 src/main.ts \
+        deno cache --min-dep-age=0 src/main.ts; \
+        mkdir -p /home/deno; \
+        chown -R deno:deno /app /deno-dir /home/deno \
     '
+
+USER deno
 
 EXPOSE 3000
 EXPOSE 3001
