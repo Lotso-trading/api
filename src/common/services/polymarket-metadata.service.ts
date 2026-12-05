@@ -164,7 +164,17 @@ export class PolymarketMetadataService {
                     ],
                     conditionId: { $ne: "0x" },
                 })
+                .select({
+                    _id: 1,
+                    conditionId: 1,
+                    marketSlug: 1,
+                    assetAddress: 1,
+                    endDate: 1,
+                    eventSlug: 1,
+                    status: 1,
+                })
                 .limit(200)
+                .lean()
                 .exec();
 
             if (positionsToBackfill.length === 0) return;

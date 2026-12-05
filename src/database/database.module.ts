@@ -7,8 +7,8 @@ import { getMongoUri } from "../config/env.config.ts";
         MongooseModule.forRootAsync({
             useFactory: () => ({
                 uri: getMongoUri(),
-                maxPoolSize: 20,
-                minPoolSize: 5,
+                maxPoolSize: 10,
+                minPoolSize: 1,
                 serverSelectionTimeoutMS: 5000,
             }),
         }),
