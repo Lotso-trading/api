@@ -360,6 +360,48 @@ Deno.test("EventsGateway - bloque l'usurpation role=bot/dryRun et authentifie WS
         });
         assertEquals(badOriginRejected, true);
 
+        const proxiedSameOriginAllowed = await new Promise<boolean>((resolve, reject) => {
+            const client = new WsClient(`ws://127.0.0.1:${boundPort}/ws`, {
+                headers: {
+                    Host: "188.245.173.61:5173",
+                    Origin: "http://188.245.173.61:5173",
+                    "X-Forwarded-Proto": "http",
+                    Cookie: `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+                },
+            });
+            client.on("unexpected-response", (_req: unknown, res: { statusCode?: number }) => {
+                client.terminate();
+                resolve(res.statusCode === 101);
+            });
+            client.on("open", () => {
+                client.close();
+                resolve(true);
+            });
+            client.on("error", reject);
+        });
+        assertEquals(proxiedSameOriginAllowed, true);
+
+        const crossPortSameHostRejected = await new Promise<boolean>((resolve, reject) => {
+            const client = new WsClient(`ws://127.0.0.1:${boundPort}/ws`, {
+                headers: {
+                    Host: "188.245.173.61:5173",
+                    Origin: "http://188.245.173.61:8080",
+                    "X-Forwarded-Proto": "http",
+                    Cookie: `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+                },
+            });
+            client.on("unexpected-response", (_req: unknown, res: { statusCode?: number }) => {
+                resolve(res.statusCode === 403);
+                client.terminate();
+            });
+            client.on("open", () => {
+                client.close();
+                resolve(false);
+            });
+            client.on("error", reject);
+        });
+        assertEquals(crossPortSameHostRejected, true);
+
         const spoofCloseCode = await new Promise<number>((resolve) => {
             const client = new WsClient(`ws://127.0.0.1:${boundPort}`, {
                 headers: {

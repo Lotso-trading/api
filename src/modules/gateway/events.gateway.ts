@@ -24,9 +24,29 @@ function readHeaderValue(
     return typeof val === "string" ? val : undefined;
 }
 
+function resolveRequestOrigin(
+    hostHeader: string | undefined,
+    forwardedProtoHeader: string | undefined,
+    isTlsSocket: boolean
+): string | null {
+    if (!hostHeader) return null;
+    const trimmedHost = hostHeader.trim().toLowerCase();
+    if (!trimmedHost) return null;
+    const rawProto = forwardedProtoHeader?.split(",")[0]?.trim().toLowerCase();
+    const scheme =
+        rawProto === "https" || rawProto === "http" ? rawProto : isTlsSocket ? "https" : "http";
+    try {
+        return new URL(`${scheme}://${trimmedHost}`).origin;
+    } catch {
+        return null;
+    }
+}
+
 function isAllowedWsOrigin(
     originHeader: string | undefined,
     hostHeader: string | undefined,
+    forwardedProtoHeader: string | undefined,
+    isTlsSocket: boolean,
     configuredOrigins: Set<string>
 ): boolean {
     if (!originHeader) return true;
@@ -36,12 +56,18 @@ function isAllowedWsOrigin(
     } catch {
         return false;
     }
-    if (configuredOrigins.size > 0) {
-        return configuredOrigins.has(parsedOrigin.origin);
+    if (configuredOrigins.has(parsedOrigin.origin)) {
+        return true;
     }
-    if (!hostHeader) return false;
-    const hostWithoutPort = hostHeader.split(":")[0]?.toLowerCase();
-    return Boolean(hostWithoutPort && parsedOrigin.hostname.toLowerCase() === hostWithoutPort);
+    const requestOrigin = resolveRequestOrigin(hostHeader, forwardedProtoHeader, isTlsSocket);
+    if (requestOrigin && parsedOrigin.origin === requestOrigin) {
+        return true;
+    }
+    if (configuredOrigins.size === 0 && hostHeader) {
+        const hostWithoutPort = hostHeader.split(":")[0]?.toLowerCase();
+        return Boolean(hostWithoutPort && parsedOrigin.hostname.toLowerCase() === hostWithoutPort);
+    }
+    return false;
 }
 
 @Injectable()
@@ -134,6 +160,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private async authenticateUpgradeRequest(
         req: IncomingMessage,
         originHeader: string | undefined,
+        isTlsSocket: boolean,
         allowedOrigins: Set<string>
     ): Promise<
         { allowed: true; role: AuthRole } | { allowed: false; code: number; reason: string }
@@ -154,7 +181,19 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         }
 
         const hostHeader = readHeaderValue(headers, "host");
-        if (!isAllowedWsOrigin(originHeader, hostHeader, allowedOrigins)) {
+        const forwardedProtoHeader = readHeaderValue(headers, "x-forwarded-proto");
+        if (
+            !isAllowedWsOrigin(
+                originHeader,
+                hostHeader,
+                forwardedProtoHeader,
+                isTlsSocket,
+                allowedOrigins
+            )
+        ) {
+            console.warn(
+                `[EventsGateway] Upgrade WebSocket refusé (403 Origin) : origin=${originHeader} host=${hostHeader ?? "none"}`
+            );
             return { allowed: false, code: 403, reason: "Forbidden Origin" };
         }
 
@@ -185,7 +224,12 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                     info: { origin?: string; req: IncomingMessage; secure?: boolean },
                     callback: (res: boolean, code?: number, message?: string) => void
                 ) => {
-                    void this.authenticateUpgradeRequest(info.req, info.origin, allowedOrigins)
+                    void this.authenticateUpgradeRequest(
+                        info.req,
+                        info.origin,
+                        Boolean(info.secure),
+                        allowedOrigins
+                    )
                         .then((result) => {
                             if (!result.allowed) {
                                 callback(false, result.code, result.reason);
