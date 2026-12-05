@@ -11,6 +11,12 @@ import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { WhaleTradesService } from "./whale-trades.service.ts";
 
+const ExtendedWhaleTradeSchema = WhaleTradeSchema.extend({
+    groupItemTitle: z.string().trim().optional(),
+    eventTitle: z.string().trim().optional(),
+    outcomeOptions: z.array(z.string()).optional(),
+});
+
 export const UnresolvedMarketsQuerySchema = z.object({
     limit: z.coerce.number().int().min(1).max(100).default(30),
 });
@@ -23,7 +29,7 @@ export class WhaleTradesController {
     @AllowedRoles("bot")
     @Post()
     async recordWhaleTrade(
-        @Body(new ZodValidationPipe(WhaleTradeSchema)) dto: WhaleTradeRecord
+        @Body(new ZodValidationPipe(ExtendedWhaleTradeSchema)) dto: WhaleTradeRecord
     ): Promise<WhaleTradeRecord> {
         return await this.whaleTradesService.recordWhaleTrade(dto);
     }

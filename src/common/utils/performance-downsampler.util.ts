@@ -513,6 +513,8 @@ export function buildPerformanceDashboard(params: {
                         targetAlias: pt.targetAlias,
                         marketQuestion: pt.marketQuestion,
                         outcomeLabel: pt.outcomeLabel,
+                        ...(pt.groupItemTitle ? { groupItemTitle: pt.groupItemTitle } : {}),
+                        ...(pt.eventTitle ? { eventTitle: pt.eventTitle } : {}),
                         botAction: pt.botAction,
                         rejectionReason: pt.rejectionReason,
                         rejectionCategory: pt.rejectionCategory,

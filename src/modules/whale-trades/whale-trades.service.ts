@@ -3,9 +3,10 @@ import type {
     UnresolvedWhaleTradeMarket,
     WhaleTradeRecord,
 } from "@lotso-trading/shared";
-import { Injectable } from "@nestjs/common";
+import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
 import {
     buildDryRunFilter,
     resolveEffectiveDryRun,
@@ -28,7 +29,9 @@ export class WhaleTradesService {
     constructor(
         @InjectModel(WhaleTradeModel.name)
         private readonly whaleTradeModel: Model<WhaleTradeDocument>,
-        private readonly eventsGateway: EventsGateway
+        private readonly eventsGateway: EventsGateway,
+        @Optional()
+        private readonly metadataService?: PolymarketMetadataService
     ) {}
 
     async recordWhaleTrade(dto: WhaleTradeRecord): Promise<WhaleTradeRecord> {
@@ -46,8 +49,48 @@ export class WhaleTradesService {
             return this.mapToWhaleTradeRecord(existing);
         }
 
+        const dtoOpts = dto as WhaleTradeRecord & {
+            groupItemTitle?: string;
+            eventTitle?: string;
+            outcomeOptions?: string[];
+        };
+        let resolvedGroupItemTitle = dtoOpts.groupItemTitle;
+        let resolvedEventTitle = dtoOpts.eventTitle;
+        let resolvedOutcomeOptions = dtoOpts.outcomeOptions;
+        let resolvedEventSlug = dto.eventSlug;
+        let resolvedMarketQuestion = dto.marketQuestion;
+        let resolvedOutcomeLabel = dto.outcomeLabel;
+        let resolvedEndDate = dto.endDate;
+
+        if (
+            this.metadataService &&
+            dto.conditionId &&
+            dto.conditionId !== "0x" &&
+            (!resolvedGroupItemTitle || !resolvedEventTitle || !resolvedOutcomeLabel)
+        ) {
+            const meta = await this.metadataService.resolveMarketMetadata(
+                dto.conditionId,
+                dto.marketSlug,
+                dto.assetAddress
+            );
+            resolvedGroupItemTitle = resolvedGroupItemTitle || meta.groupItemTitle;
+            resolvedEventTitle = resolvedEventTitle || meta.eventTitle;
+            resolvedOutcomeOptions = resolvedOutcomeOptions || meta.outcomeOptions;
+            resolvedEventSlug = resolvedEventSlug || meta.eventSlug;
+            resolvedMarketQuestion = resolvedMarketQuestion || meta.marketQuestion;
+            resolvedOutcomeLabel = meta.outcomeLabel || resolvedOutcomeLabel;
+            resolvedEndDate = resolvedEndDate || meta.endDate;
+        }
+
         const created = new this.whaleTradeModel({
             ...dto,
+            eventSlug: resolvedEventSlug,
+            marketQuestion: resolvedMarketQuestion,
+            outcomeLabel: resolvedOutcomeLabel,
+            endDate: resolvedEndDate,
+            ...(resolvedGroupItemTitle ? { groupItemTitle: resolvedGroupItemTitle } : {}),
+            ...(resolvedEventTitle ? { eventTitle: resolvedEventTitle } : {}),
+            ...(resolvedOutcomeOptions?.length ? { outcomeOptions: resolvedOutcomeOptions } : {}),
             targetAddress: dto.targetAddress.toLowerCase(),
             assetAddress: dto.assetAddress?.toLowerCase(),
         });
@@ -266,6 +309,11 @@ export class WhaleTradesService {
             eventSlug: doc.eventSlug ? String(doc.eventSlug) : undefined,
             marketQuestion: doc.marketQuestion ? String(doc.marketQuestion) : undefined,
             outcomeLabel: doc.outcomeLabel ? String(doc.outcomeLabel) : undefined,
+            ...(doc.groupItemTitle ? { groupItemTitle: String(doc.groupItemTitle) } : {}),
+            ...(doc.eventTitle ? { eventTitle: String(doc.eventTitle) } : {}),
+            ...(Array.isArray(doc.outcomeOptions) && doc.outcomeOptions.length > 0
+                ? { outcomeOptions: doc.outcomeOptions.map(String) }
+                : {}),
             endDate: doc.endDate ? String(doc.endDate) : undefined,
             side: doc.side as WhaleTradeRecord["side"],
             price: Number(doc.price),

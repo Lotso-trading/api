@@ -5,6 +5,12 @@ import type { PositionDocument } from "../../database/schemas/position.schema.ts
 const CORRUPTED_EVENT_SLUG = "xi-jinping-out-before-2027";
 const CORRUPTED_END_DATE = "2027-01-01T04:59:00Z";
 const IGNORED_MARKET_SLUGS = new Set(["market", "polymarket-market", "polygon-onchain"]);
+const PLACEHOLDER_QUESTIONS = new Set([
+    "",
+    "polymarket question",
+    "question inconnue",
+    "unknown question",
+]);
 
 const MAX_CACHE_ENTRIES = 2000;
 const POSITIVE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -14,7 +20,22 @@ const BACKGROUND_CONCURRENCY = 3;
 interface CachedMarketMetadata {
     date: string;
     eventSlug?: string;
+    eventTitle?: string;
+    groupItemTitle?: string;
+    question?: string;
+    outcomeOptions?: string[];
+    tokenOutcomes?: Record<string, string>;
     timestamp: number;
+}
+
+export interface ResolvedMarketMetadata {
+    endDate?: string;
+    eventSlug?: string;
+    eventTitle?: string;
+    groupItemTitle?: string;
+    marketQuestion?: string;
+    outcomeOptions?: string[];
+    outcomeLabel?: string;
 }
 
 export interface PositionMetadataFields {
@@ -24,20 +45,89 @@ export interface PositionMetadataFields {
     assetAddress?: string;
     endDate?: string;
     eventSlug?: string;
+    eventTitle?: string;
+    groupItemTitle?: string;
+    marketQuestion?: string;
+    outcomeLabel?: string;
+    outcomeOptions?: string[];
     status?: string;
+}
+
+export interface UpdatableMetadataModel {
+    updateOne(filter: Record<string, unknown>, update: Record<string, unknown>): unknown;
+}
+
+function cleanText(value: unknown): string | undefined {
+    if (typeof value !== "string") return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isPlaceholderQuestion(question?: string): boolean {
+    if (!question) return true;
+    return PLACEHOLDER_QUESTIONS.has(question.trim().toLowerCase());
+}
+
+function parseStringArray(raw: unknown): string[] | undefined {
+    let arr: unknown[] | null = null;
+    if (Array.isArray(raw)) {
+        arr = raw;
+    } else if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (trimmed.startsWith("[")) {
+            try {
+                const parsed: unknown = JSON.parse(trimmed);
+                if (Array.isArray(parsed)) arr = parsed;
+            } catch {
+                return undefined;
+            }
+        }
+    }
+    if (!arr) return undefined;
+    const result = arr
+        .map((item) => (typeof item === "string" ? item.trim() : String(item ?? "").trim()))
+        .filter((item) => item.length > 0);
+    return result.length > 0 ? result : undefined;
+}
+
+function mergeTokenOutcomes(
+    target: Record<string, string>,
+    clobTokenIdsRaw: unknown,
+    outcomesRaw: unknown
+): void {
+    const tokenIds = parseStringArray(clobTokenIdsRaw);
+    const outcomes = parseStringArray(outcomesRaw);
+    if (!tokenIds || !outcomes) return;
+    const count = Math.min(tokenIds.length, outcomes.length);
+    for (let i = 0; i < count; i++) {
+        const tokenId = tokenIds[i]?.trim().toLowerCase();
+        const outcome = outcomes[i]?.trim();
+        if (tokenId && outcome && !target[tokenId]) {
+            target[tokenId] = outcome;
+        }
+    }
+}
+
+function hasResolvedCacheData(entry: CachedMarketMetadata): boolean {
+    return Boolean(
+        entry.date ||
+            entry.eventSlug ||
+            entry.eventTitle ||
+            entry.groupItemTitle ||
+            entry.question ||
+            (entry.outcomeOptions && entry.outcomeOptions.length > 0) ||
+            (entry.tokenOutcomes && Object.keys(entry.tokenOutcomes).length > 0)
+    );
 }
 
 @Injectable()
 export class PolymarketMetadataService {
     private readonly cache = new Map<string, CachedMarketMetadata>();
-    private readonly inFlightLookups = new Map<
-        string,
-        Promise<{ endDate?: string; eventSlug?: string }>
-    >();
+    private readonly inFlightLookups = new Map<string, Promise<CachedMarketMetadata>>();
     private readonly pendingBackgroundKeys = new Set<string>();
     private readonly backgroundQueue: Array<{
         doc: PositionMetadataFields;
-        positionModel: Model<PositionDocument>;
+        model: UpdatableMetadataModel;
         key: string;
     }> = [];
     private activeBackgroundWorkers = 0;
@@ -55,7 +145,7 @@ export class PolymarketMetadataService {
     private getValidCachedEntry(conditionId: string): CachedMarketMetadata | undefined {
         const cached = this.cache.get(conditionId);
         if (!cached) return undefined;
-        const ttl = cached.date || cached.eventSlug ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
+        const ttl = hasResolvedCacheData(cached) ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS;
         if (Date.now() - cached.timestamp >= ttl) {
             this.cache.delete(conditionId);
             return undefined;
@@ -76,6 +166,29 @@ export class PolymarketMetadataService {
             }
         }
         this.cache.set(conditionId, entry);
+    }
+
+    private toResolvedMetadata(
+        entry: CachedMarketMetadata,
+        assetAddress?: string
+    ): ResolvedMarketMetadata {
+        const normalizedAsset = assetAddress?.trim().toLowerCase();
+        const tokenOutcome =
+            normalizedAsset && entry.tokenOutcomes
+                ? entry.tokenOutcomes[normalizedAsset]
+                : undefined;
+
+        return {
+            ...(entry.date ? { endDate: entry.date } : {}),
+            ...(entry.eventSlug ? { eventSlug: entry.eventSlug } : {}),
+            ...(entry.eventTitle ? { eventTitle: entry.eventTitle } : {}),
+            ...(entry.groupItemTitle ? { groupItemTitle: entry.groupItemTitle } : {}),
+            ...(entry.question ? { marketQuestion: entry.question } : {}),
+            ...(entry.outcomeOptions && entry.outcomeOptions.length > 0
+                ? { outcomeOptions: entry.outcomeOptions }
+                : {}),
+            ...(tokenOutcome ? { outcomeLabel: tokenOutcome } : {}),
+        };
     }
 
     isCorruptedEventSlug(eventSlug?: string, marketSlug?: string): boolean {
@@ -161,6 +274,9 @@ export class PolymarketMetadataService {
                             eventSlug: CORRUPTED_EVENT_SLUG,
                             marketSlug: { $ne: CORRUPTED_EVENT_SLUG },
                         },
+                        { eventTitle: { $exists: false } },
+                        { eventTitle: "" },
+                        { eventTitle: null },
                     ],
                     conditionId: { $ne: "0x" },
                 })
@@ -171,6 +287,11 @@ export class PolymarketMetadataService {
                     assetAddress: 1,
                     endDate: 1,
                     eventSlug: 1,
+                    eventTitle: 1,
+                    groupItemTitle: 1,
+                    marketQuestion: 1,
+                    outcomeLabel: 1,
+                    outcomeOptions: 1,
                     status: 1,
                 })
                 .limit(200)
@@ -225,6 +346,34 @@ export class PolymarketMetadataService {
             if (cached.eventSlug && (!doc.eventSlug || isCorruptedSlug)) {
                 doc.eventSlug = cached.eventSlug;
             }
+            if (cached.eventTitle && !doc.eventTitle) {
+                doc.eventTitle = cached.eventTitle;
+            }
+            if (cached.groupItemTitle && !doc.groupItemTitle) {
+                doc.groupItemTitle = cached.groupItemTitle;
+            }
+            if (
+                cached.outcomeOptions &&
+                cached.outcomeOptions.length > 0 &&
+                (!doc.outcomeOptions || doc.outcomeOptions.length === 0)
+            ) {
+                doc.outcomeOptions = cached.outcomeOptions;
+            }
+            if (cached.question && isPlaceholderQuestion(doc.marketQuestion)) {
+                doc.marketQuestion = cached.question;
+            }
+            const normalizedAsset = doc.assetAddress?.trim().toLowerCase();
+            const resolvedTokenOutcome =
+                normalizedAsset && cached.tokenOutcomes
+                    ? cached.tokenOutcomes[normalizedAsset]
+                    : undefined;
+            if (
+                resolvedTokenOutcome &&
+                (!doc.outcomeLabel ||
+                    doc.outcomeLabel.trim().toLowerCase() !== resolvedTokenOutcome.toLowerCase())
+            ) {
+                doc.outcomeLabel = resolvedTokenOutcome;
+            }
         }
     }
 
@@ -233,28 +382,29 @@ export class PolymarketMetadataService {
      */
     scheduleBackgroundEnrichment<T extends PositionMetadataFields>(
         docs: T[],
-        positionModel: Model<PositionDocument>
+        model: UpdatableMetadataModel
     ): void {
-        if (typeof positionModel?.updateOne !== "function") {
+        if (typeof model?.updateOne !== "function") {
             return;
         }
         for (const doc of docs) {
             if (!doc.conditionId || doc.conditionId === "0x") continue;
             const isCorruptedSlug = this.isCorruptedEventSlug(doc.eventSlug, doc.marketSlug);
             const needsEndDate = this.shouldRefreshEndDate(doc);
-            if (!needsEndDate && doc.eventSlug && !isCorruptedSlug) continue;
+            const needsOptionContext = !doc.eventTitle || !doc.groupItemTitle || !doc.outcomeLabel;
+            if (!needsEndDate && doc.eventSlug && !isCorruptedSlug && !needsOptionContext) continue;
 
-            // Évite de relancer un appel externe si un résultat négatif récent est encore en cache
+            // Si ce conditionId vient déjà d'être interrogé (cache positif ou négatif), on ne relance pas de fetch
             const cached = this.getValidCachedEntry(doc.conditionId);
-            if (cached && !cached.date && !cached.eventSlug) continue;
+            if (cached) continue;
 
-            const dedupKey = `${doc._id ? String(doc._id) : doc.conditionId}:${doc.conditionId}`;
+            const dedupKey = `${doc._id ? String(doc._id) : `${doc.conditionId}:${doc.assetAddress ?? ""}`}:${doc.conditionId}`;
             if (this.pendingBackgroundKeys.has(dedupKey)) continue;
 
             this.pendingBackgroundKeys.add(dedupKey);
             this.backgroundQueue.push({
                 doc: { ...doc },
-                positionModel,
+                model,
                 key: dedupKey,
             });
         }
@@ -270,7 +420,7 @@ export class PolymarketMetadataService {
             const job = this.backgroundQueue.shift();
             if (!job) break;
             this.activeBackgroundWorkers++;
-            void this.enrichSinglePosition(job.doc, job.positionModel)
+            void this.enrichSinglePosition(job.doc, job.model)
                 .catch((err: unknown) => {
                     console.warn("[PolymarketMetadata] Échec enrichissement arrière-plan:", err);
                 })
@@ -294,7 +444,7 @@ export class PolymarketMetadataService {
 
     async enrichPositionsMetadata<T extends PositionMetadataFields>(
         docs: T[],
-        positionModel: Model<PositionDocument>
+        model: UpdatableMetadataModel
     ): Promise<void> {
         let cursor = 0;
         const worker = async (): Promise<void> => {
@@ -302,7 +452,7 @@ export class PolymarketMetadataService {
                 const idx = cursor++;
                 const doc = docs[idx];
                 if (!doc) continue;
-                await this.enrichSinglePosition(doc, positionModel);
+                await this.enrichSinglePosition(doc, model);
             }
         };
         await Promise.all(
@@ -314,12 +464,13 @@ export class PolymarketMetadataService {
 
     private async enrichSinglePosition<T extends PositionMetadataFields>(
         doc: T,
-        positionModel: Model<PositionDocument>
+        model: UpdatableMetadataModel
     ): Promise<boolean> {
         const isCorruptedSlug = this.isCorruptedEventSlug(doc.eventSlug, doc.marketSlug);
         const needsEndDate = this.shouldRefreshEndDate(doc);
+        const needsOptionContext = !doc.eventTitle || !doc.groupItemTitle || !doc.outcomeLabel;
         if (
-            (needsEndDate || !doc.eventSlug || isCorruptedSlug) &&
+            (needsEndDate || !doc.eventSlug || isCorruptedSlug || needsOptionContext) &&
             doc.conditionId &&
             doc.conditionId !== "0x"
         ) {
@@ -328,7 +479,7 @@ export class PolymarketMetadataService {
                 doc.marketSlug,
                 doc.assetAddress
             );
-            const updateFields: Record<string, string> = {};
+            const updateFields: Record<string, unknown> = {};
             if (resolved.endDate && needsEndDate && resolved.endDate !== doc.endDate) {
                 doc.endDate = resolved.endDate;
                 updateFields.endDate = resolved.endDate;
@@ -337,8 +488,37 @@ export class PolymarketMetadataService {
                 doc.eventSlug = resolved.eventSlug;
                 updateFields.eventSlug = resolved.eventSlug;
             }
+            if (resolved.eventTitle && !doc.eventTitle) {
+                doc.eventTitle = resolved.eventTitle;
+                updateFields.eventTitle = resolved.eventTitle;
+            }
+            if (resolved.groupItemTitle && !doc.groupItemTitle) {
+                doc.groupItemTitle = resolved.groupItemTitle;
+                updateFields.groupItemTitle = resolved.groupItemTitle;
+            }
+            if (
+                resolved.outcomeOptions &&
+                resolved.outcomeOptions.length > 0 &&
+                (!doc.outcomeOptions || doc.outcomeOptions.length === 0)
+            ) {
+                doc.outcomeOptions = resolved.outcomeOptions;
+                updateFields.outcomeOptions = resolved.outcomeOptions;
+            }
+            if (resolved.marketQuestion && isPlaceholderQuestion(doc.marketQuestion)) {
+                doc.marketQuestion = resolved.marketQuestion;
+                updateFields.marketQuestion = resolved.marketQuestion;
+            }
+            if (
+                resolved.outcomeLabel &&
+                (!doc.outcomeLabel ||
+                    doc.outcomeLabel.trim().toLowerCase() !== resolved.outcomeLabel.toLowerCase())
+            ) {
+                doc.outcomeLabel = resolved.outcomeLabel;
+                updateFields.outcomeLabel = resolved.outcomeLabel;
+            }
+
             if (Object.keys(updateFields).length > 0 && doc._id !== undefined) {
-                await positionModel.updateOne({ _id: doc._id }, { $set: updateFields });
+                await model.updateOne({ _id: doc._id }, { $set: updateFields });
                 return true;
             }
         }
@@ -349,20 +529,20 @@ export class PolymarketMetadataService {
         conditionId: string,
         marketSlug?: string,
         assetAddress?: string
-    ): Promise<{ endDate?: string; eventSlug?: string }> {
+    ): Promise<ResolvedMarketMetadata> {
         if (!conditionId || conditionId === "0x") return {};
 
         const cached = this.getValidCachedEntry(conditionId);
         if (cached) {
-            if (cached.date || cached.eventSlug) {
-                return { endDate: cached.date || undefined, eventSlug: cached.eventSlug };
-            }
-            return {};
+            return hasResolvedCacheData(cached)
+                ? this.toResolvedMetadata(cached, assetAddress)
+                : {};
         }
 
         const inFlight = this.inFlightLookups.get(conditionId);
         if (inFlight) {
-            return await inFlight;
+            const entry = await inFlight;
+            return hasResolvedCacheData(entry) ? this.toResolvedMetadata(entry, assetAddress) : {};
         }
 
         const lookupPromise = this.fetchMarketMetadataRemote(
@@ -373,22 +553,28 @@ export class PolymarketMetadataService {
             this.inFlightLookups.delete(conditionId);
         });
         this.inFlightLookups.set(conditionId, lookupPromise);
-        return await lookupPromise;
+        const entry = await lookupPromise;
+        return hasResolvedCacheData(entry) ? this.toResolvedMetadata(entry, assetAddress) : {};
     }
 
     private async fetchMarketMetadataRemote(
         conditionId: string,
         marketSlug?: string,
         assetAddress?: string
-    ): Promise<{ endDate?: string; eventSlug?: string }> {
+    ): Promise<CachedMarketMetadata> {
         let clobFallbackDate: string | undefined;
         let resolvedDate: string | undefined;
         let resolvedEventSlug: string | undefined;
+        let resolvedEventTitle: string | undefined;
+        let resolvedGroupItemTitle: string | undefined;
+        let resolvedQuestion: string | undefined;
+        let resolvedOutcomeOptions: string[] | undefined;
+        const tokenOutcomes: Record<string, string> = {};
 
         const isHexConditionId = conditionId.startsWith("0x") && conditionId.length >= 64;
         const isTokenIdDecimal = !isHexConditionId && /^\d+$/.test(conditionId);
 
-        // 1. Appel CLOB API (conservé en fallback car end_date_iso est souvent tronqué à T00:00:00Z)
+        // 1. Appel CLOB API (end_date_iso fallback + tokens -> outcome exact)
         try {
             const clobUrl = isTokenIdDecimal
                 ? `https://clob.polymarket.com/markets?token_id=${conditionId}`
@@ -401,14 +587,31 @@ export class PolymarketMetadataService {
                     end_date_iso?: string;
                     game_start_time?: string;
                     endDate?: string;
+                    question?: string;
+                    tokens?: Array<{ token_id?: string; outcome?: string }>;
                 };
                 clobFallbackDate = data?.endDate || data?.end_date_iso || data?.game_start_time;
+                resolvedQuestion ??= cleanText(data?.question);
+                if (Array.isArray(data?.tokens) && data.tokens.length > 0) {
+                    const clobOutcomes: string[] = [];
+                    for (const tok of data.tokens) {
+                        const out = cleanText(tok?.outcome);
+                        const tid = tok?.token_id?.trim().toLowerCase();
+                        if (out) clobOutcomes.push(out);
+                        if (tid && out && !tokenOutcomes[tid]) {
+                            tokenOutcomes[tid] = out;
+                        }
+                    }
+                    if (!resolvedOutcomeOptions && clobOutcomes.length > 0) {
+                        resolvedOutcomeOptions = clobOutcomes;
+                    }
+                }
             }
         } catch (_err: unknown) {
             // Poursuite vers Gamma
         }
 
-        // 2. Appel Gamma API par condition_ids (prioritaire pour endDate exacte + eventSlug)
+        // 2. Appel Gamma API par condition_ids (prioritaire pour endDate, eventSlug, eventTitle, groupItemTitle, outcomes)
         if (isHexConditionId) {
             for (const suffix of ["", "&closed=true"]) {
                 try {
@@ -422,7 +625,11 @@ export class PolymarketMetadataService {
                             endDate?: string;
                             endDateIso?: string;
                             game_start_time?: string;
-                            events?: Array<{ slug?: string }>;
+                            question?: string;
+                            groupItemTitle?: string;
+                            outcomes?: string[] | string;
+                            clobTokenIds?: string[] | string;
+                            events?: Array<{ slug?: string; title?: string }>;
                         }>;
                         const matched = Array.isArray(list)
                             ? list.find(
@@ -432,7 +639,19 @@ export class PolymarketMetadataService {
                         if (matched) {
                             resolvedDate ??=
                                 matched.endDate || matched.endDateIso || matched.game_start_time;
-                            resolvedEventSlug ??= matched.events?.[0]?.slug;
+                            resolvedEventSlug ??= cleanText(matched.events?.[0]?.slug);
+                            resolvedEventTitle ??= cleanText(matched.events?.[0]?.title);
+                            resolvedGroupItemTitle ??= cleanText(matched.groupItemTitle);
+                            resolvedQuestion ??= cleanText(matched.question);
+                            const parsedOutcomes = parseStringArray(matched.outcomes);
+                            if (parsedOutcomes) {
+                                resolvedOutcomeOptions = parsedOutcomes;
+                            }
+                            mergeTokenOutcomes(
+                                tokenOutcomes,
+                                matched.clobTokenIds,
+                                matched.outcomes
+                            );
                             break;
                         }
                     }
@@ -459,10 +678,13 @@ export class PolymarketMetadataService {
                     const list = (await res.json()) as Array<{
                         conditionId?: string;
                         clobTokenIds?: string[] | string;
+                        outcomes?: string[] | string;
                         endDate?: string;
                         endDateIso?: string;
                         game_start_time?: string;
-                        events?: Array<{ slug?: string }>;
+                        question?: string;
+                        groupItemTitle?: string;
+                        events?: Array<{ slug?: string; title?: string }>;
                     }>;
                     const matched = Array.isArray(list)
                         ? list.find((m) => {
@@ -474,11 +696,8 @@ export class PolymarketMetadataService {
                                   return true;
                               }
                               if (m.clobTokenIds) {
-                                  const ids =
-                                      typeof m.clobTokenIds === "string"
-                                          ? JSON.parse(m.clobTokenIds)
-                                          : m.clobTokenIds;
-                                  return Array.isArray(ids) && ids.includes(effectiveTokenId);
+                                  const ids = parseStringArray(m.clobTokenIds);
+                                  return Boolean(ids?.includes(effectiveTokenId));
                               }
                               return true;
                           })
@@ -486,7 +705,15 @@ export class PolymarketMetadataService {
                     if (matched) {
                         resolvedDate ??=
                             matched.endDate || matched.endDateIso || matched.game_start_time;
-                        resolvedEventSlug ??= matched.events?.[0]?.slug;
+                        resolvedEventSlug ??= cleanText(matched.events?.[0]?.slug);
+                        resolvedEventTitle ??= cleanText(matched.events?.[0]?.title);
+                        resolvedGroupItemTitle ??= cleanText(matched.groupItemTitle);
+                        resolvedQuestion ??= cleanText(matched.question);
+                        const parsedOutcomes = parseStringArray(matched.outcomes);
+                        if (parsedOutcomes && !resolvedOutcomeOptions) {
+                            resolvedOutcomeOptions = parsedOutcomes;
+                        }
+                        mergeTokenOutcomes(tokenOutcomes, matched.clobTokenIds, matched.outcomes);
                     }
                 }
             } catch (_err: unknown) {
@@ -508,17 +735,56 @@ export class PolymarketMetadataService {
                 if (eventRes.ok) {
                     const eventList = (await eventRes.json()) as Array<{
                         slug?: string;
+                        title?: string;
                         endDate?: string;
                         endDateIso?: string;
-                        markets?: Array<{ endDate?: string; endDateIso?: string }>;
+                        markets?: Array<{
+                            conditionId?: string;
+                            endDate?: string;
+                            endDateIso?: string;
+                            question?: string;
+                            groupItemTitle?: string;
+                            outcomes?: string[] | string;
+                            clobTokenIds?: string[] | string;
+                        }>;
                     }>;
                     const ev = eventList[0];
+                    const matchingSubMarket = ev?.markets?.find((m) => {
+                        if (
+                            m.conditionId &&
+                            m.conditionId.toLowerCase() === conditionId.toLowerCase()
+                        ) {
+                            return true;
+                        }
+                        if (effectiveTokenId && m.clobTokenIds) {
+                            return Boolean(
+                                parseStringArray(m.clobTokenIds)?.includes(effectiveTokenId)
+                            );
+                        }
+                        return false;
+                    });
                     resolvedDate ??=
+                        matchingSubMarket?.endDate ||
+                        matchingSubMarket?.endDateIso ||
                         ev?.endDate ||
                         ev?.endDateIso ||
                         ev?.markets?.[0]?.endDate ||
                         ev?.markets?.[0]?.endDateIso;
-                    resolvedEventSlug ??= ev?.slug || marketSlug;
+                    resolvedEventSlug ??= cleanText(ev?.slug) || marketSlug;
+                    resolvedEventTitle ??= cleanText(ev?.title);
+                    if (matchingSubMarket) {
+                        resolvedGroupItemTitle ??= cleanText(matchingSubMarket.groupItemTitle);
+                        resolvedQuestion ??= cleanText(matchingSubMarket.question);
+                        const parsedOutcomes = parseStringArray(matchingSubMarket.outcomes);
+                        if (parsedOutcomes && !resolvedOutcomeOptions) {
+                            resolvedOutcomeOptions = parsedOutcomes;
+                        }
+                        mergeTokenOutcomes(
+                            tokenOutcomes,
+                            matchingSubMarket.clobTokenIds,
+                            matchingSubMarket.outcomes
+                        );
+                    }
                 }
             } catch (_err: unknown) {
                 // Ignoré
@@ -534,10 +800,25 @@ export class PolymarketMetadataService {
                         const marketList = (await marketRes.json()) as Array<{
                             endDate?: string;
                             endDateIso?: string;
-                            events?: Array<{ slug?: string }>;
+                            question?: string;
+                            groupItemTitle?: string;
+                            outcomes?: string[] | string;
+                            clobTokenIds?: string[] | string;
+                            events?: Array<{ slug?: string; title?: string }>;
                         }>;
-                        resolvedDate ??= marketList[0]?.endDate || marketList[0]?.endDateIso;
-                        resolvedEventSlug ??= marketList[0]?.events?.[0]?.slug;
+                        const first = marketList[0];
+                        resolvedDate ??= first?.endDate || first?.endDateIso;
+                        resolvedEventSlug ??= cleanText(first?.events?.[0]?.slug);
+                        resolvedEventTitle ??= cleanText(first?.events?.[0]?.title);
+                        resolvedGroupItemTitle ??= cleanText(first?.groupItemTitle);
+                        resolvedQuestion ??= cleanText(first?.question);
+                        const parsedOutcomes = parseStringArray(first?.outcomes);
+                        if (parsedOutcomes && !resolvedOutcomeOptions) {
+                            resolvedOutcomeOptions = parsedOutcomes;
+                        }
+                        if (first) {
+                            mergeTokenOutcomes(tokenOutcomes, first.clobTokenIds, first.outcomes);
+                        }
                     }
                 } catch (_err: unknown) {
                     // Ignoré
@@ -547,18 +828,21 @@ export class PolymarketMetadataService {
 
         // Fallback final sur CLOB si Gamma n'a renvoyé aucune date
         resolvedDate ??= clobFallbackDate;
+        resolvedEventTitle ??= resolvedQuestion;
 
-        if (resolvedDate || resolvedEventSlug) {
-            this.setCachedEntry(conditionId, {
-                date: resolvedDate || "",
-                eventSlug: resolvedEventSlug,
-                timestamp: Date.now(),
-            });
-            return { endDate: resolvedDate, eventSlug: resolvedEventSlug };
-        }
+        const entry: CachedMarketMetadata = {
+            date: resolvedDate || "",
+            ...(resolvedEventSlug ? { eventSlug: resolvedEventSlug } : {}),
+            ...(resolvedEventTitle ? { eventTitle: resolvedEventTitle } : {}),
+            ...(resolvedGroupItemTitle ? { groupItemTitle: resolvedGroupItemTitle } : {}),
+            ...(resolvedQuestion ? { question: resolvedQuestion } : {}),
+            ...(resolvedOutcomeOptions ? { outcomeOptions: resolvedOutcomeOptions } : {}),
+            ...(Object.keys(tokenOutcomes).length > 0 ? { tokenOutcomes } : {}),
+            timestamp: Date.now(),
+        };
 
-        this.setCachedEntry(conditionId, { date: "", timestamp: Date.now() });
-        return {};
+        this.setCachedEntry(conditionId, entry);
+        return entry;
     }
 
     async resolveMarketEndDate(

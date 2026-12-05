@@ -2,6 +2,7 @@ import type { ExecutedTrade, TradesQuery } from "@lotso-trading/shared";
 import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
 import {
     buildDryRunFilter,
     resolveEffectiveDryRun,
@@ -43,7 +44,9 @@ export class TradesService {
         private readonly configModel?: Model<ConfigDocument>,
         @Optional()
         @InjectModel(WhaleTradeModel.name)
-        private readonly whaleTradeModel?: Model<WhaleTradeDocument>
+        private readonly whaleTradeModel?: Model<WhaleTradeDocument>,
+        @Optional()
+        private readonly metadataService?: PolymarketMetadataService
     ) {}
 
     async findAll(query: TradesQuery): Promise<{
@@ -68,6 +71,8 @@ export class TradesService {
             const regex = new RegExp(escapeRegex(query.search.trim()), "i");
             filter.$or = [
                 { marketQuestion: regex },
+                { eventTitle: regex },
+                { groupItemTitle: regex },
                 { marketSlug: regex },
                 { outcomeLabel: regex },
                 { rejectionReason: regex },
@@ -86,6 +91,11 @@ export class TradesService {
             this.tradeModel.find(filter).sort(sortSpec).skip(skip).limit(limit).lean().exec(),
             this.tradeModel.countDocuments(filter).exec(),
         ]);
+
+        if (this.metadataService) {
+            this.metadataService.applyCachedMetadata(docs);
+            this.metadataService.scheduleBackgroundEnrichment(docs, this.tradeModel);
+        }
 
         return buildPaginatedResponse(
             docs.map((doc) => this.mapToExecutedTrade(doc)),
@@ -147,6 +157,39 @@ export class TradesService {
             return this.mapToExecutedTrade(existing);
         }
 
+        const tradeOpts = trade as ExecutedTrade & {
+            groupItemTitle?: string;
+            eventTitle?: string;
+            outcomeOptions?: string[];
+        };
+        let resolvedEventSlug = trade.eventSlug;
+        let resolvedMarketQuestion = trade.marketQuestion;
+        let resolvedOutcomeLabel = trade.outcomeLabel;
+        let resolvedGroupItemTitle = tradeOpts.groupItemTitle;
+        let resolvedEventTitle = tradeOpts.eventTitle;
+        let resolvedOutcomeOptions = tradeOpts.outcomeOptions;
+        let resolvedEndDate = trade.endDate;
+
+        if (
+            this.metadataService &&
+            trade.conditionId &&
+            trade.conditionId !== "0x" &&
+            (!resolvedGroupItemTitle || !resolvedEventTitle || !resolvedOutcomeLabel)
+        ) {
+            const meta = await this.metadataService.resolveMarketMetadata(
+                trade.conditionId,
+                trade.marketSlug,
+                trade.assetAddress
+            );
+            resolvedEventSlug = resolvedEventSlug || meta.eventSlug;
+            resolvedMarketQuestion = resolvedMarketQuestion || meta.marketQuestion;
+            resolvedGroupItemTitle = resolvedGroupItemTitle || meta.groupItemTitle;
+            resolvedEventTitle = resolvedEventTitle || meta.eventTitle;
+            resolvedOutcomeOptions = resolvedOutcomeOptions || meta.outcomeOptions;
+            resolvedOutcomeLabel = meta.outcomeLabel || resolvedOutcomeLabel;
+            resolvedEndDate = resolvedEndDate || meta.endDate;
+        }
+
         const created = new this.tradeModel({
             tradeId: trade.id,
             detectedTradeId: trade.detectedTradeId,
@@ -154,9 +197,13 @@ export class TradesService {
             conditionId: trade.conditionId,
             assetAddress: trade.assetAddress?.toLowerCase(),
             marketSlug: trade.marketSlug,
-            eventSlug: trade.eventSlug,
-            marketQuestion: trade.marketQuestion,
-            outcomeLabel: trade.outcomeLabel,
+            eventSlug: resolvedEventSlug,
+            ...(resolvedEventTitle ? { eventTitle: resolvedEventTitle } : {}),
+            ...(resolvedGroupItemTitle ? { groupItemTitle: resolvedGroupItemTitle } : {}),
+            ...(resolvedOutcomeOptions?.length ? { outcomeOptions: resolvedOutcomeOptions } : {}),
+            marketQuestion: resolvedMarketQuestion,
+            outcomeLabel: resolvedOutcomeLabel,
+            ...(resolvedEndDate ? { endDate: resolvedEndDate } : {}),
             side: trade.side,
             targetPrice: trade.targetPrice,
             executedPrice: trade.executedPrice,
@@ -184,10 +231,13 @@ export class TradesService {
             if (trade.side === "BUY") {
                 await this.positionsService.recordBuy(trade, {
                     marketSlug: trade.marketSlug,
-                    eventSlug: trade.eventSlug,
-                    marketQuestion: trade.marketQuestion,
-                    outcomeLabel: trade.outcomeLabel,
-                    endDate: trade.endDate,
+                    eventSlug: resolvedEventSlug,
+                    eventTitle: resolvedEventTitle,
+                    groupItemTitle: resolvedGroupItemTitle,
+                    outcomeOptions: resolvedOutcomeOptions,
+                    marketQuestion: resolvedMarketQuestion,
+                    outcomeLabel: resolvedOutcomeLabel,
+                    endDate: resolvedEndDate,
                 });
             } else if (trade.side === "SELL") {
                 await this.positionsService.recordSell(trade);
@@ -256,6 +306,11 @@ export class TradesService {
             eventSlug: doc.eventSlug ? String(doc.eventSlug) : undefined,
             marketQuestion: doc.marketQuestion ? String(doc.marketQuestion) : undefined,
             outcomeLabel: doc.outcomeLabel ? String(doc.outcomeLabel) : undefined,
+            ...(doc.groupItemTitle ? { groupItemTitle: String(doc.groupItemTitle) } : {}),
+            ...(doc.eventTitle ? { eventTitle: String(doc.eventTitle) } : {}),
+            ...(Array.isArray(doc.outcomeOptions) && doc.outcomeOptions.length > 0
+                ? { outcomeOptions: doc.outcomeOptions.map(String) }
+                : {}),
             side: doc.side as ExecutedTrade["side"],
             targetPrice: Number(doc.targetPrice),
             executedPrice: Number(doc.executedPrice),

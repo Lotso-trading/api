@@ -9,7 +9,10 @@ import type {
 import { Injectable, NotFoundException, type OnModuleInit, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
-import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
+import {
+    PolymarketMetadataService,
+    type ResolvedMarketMetadata,
+} from "../../common/services/polymarket-metadata.service.ts";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import {
     buildDryRunFilter,
@@ -74,7 +77,7 @@ export class PositionsService implements OnModuleInit {
         conditionId: string,
         marketSlug?: string,
         assetAddress?: string
-    ): Promise<{ endDate?: string; eventSlug?: string }> {
+    ): Promise<ResolvedMarketMetadata> {
         return await this.metadataService.resolveMarketMetadata(
             conditionId,
             marketSlug,
@@ -520,11 +523,19 @@ export class PositionsService implements OnModuleInit {
         marketInfo?: {
             marketSlug?: string;
             eventSlug?: string;
+            eventTitle?: string;
+            groupItemTitle?: string;
+            outcomeOptions?: string[];
             marketQuestion?: string;
             outcomeLabel?: string;
             endDate?: string;
         }
     ): Promise<OpenPosition> {
+        const tradeMeta = trade as ExecutedTrade & {
+            groupItemTitle?: string;
+            eventTitle?: string;
+            outcomeOptions?: string[];
+        };
         const targetAssetAddress = (trade.assetAddress || trade.conditionId).toLowerCase();
         const tradeIsDryRun = Boolean(trade.isDryRun);
         const existing = await this.positionModel.findOne({
@@ -539,7 +550,13 @@ export class PositionsService implements OnModuleInit {
         if (!existing) {
             const positionId = `pos_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
             const providedEventSlug = marketInfo?.eventSlug || trade.eventSlug;
-            const needsMetadataLookup = !marketInfo?.endDate || !providedEventSlug;
+            const providedGroupItemTitle = marketInfo?.groupItemTitle || tradeMeta.groupItemTitle;
+            const providedEventTitle = marketInfo?.eventTitle || tradeMeta.eventTitle;
+            const providedOutcomeOptions = marketInfo?.outcomeOptions || tradeMeta.outcomeOptions;
+            const needsMetadataLookup =
+                !marketInfo?.endDate ||
+                !providedEventSlug ||
+                (!providedGroupItemTitle && !providedEventTitle);
             const resolvedMeta = needsMetadataLookup
                 ? await this.resolveMarketMetadata(
                       trade.conditionId,
@@ -549,6 +566,14 @@ export class PositionsService implements OnModuleInit {
                 : {};
             const resolvedEndDate = marketInfo?.endDate || resolvedMeta.endDate;
             const resolvedEventSlug = providedEventSlug || resolvedMeta.eventSlug;
+            const resolvedGroupItemTitle = providedGroupItemTitle || resolvedMeta.groupItemTitle;
+            const resolvedEventTitle = providedEventTitle || resolvedMeta.eventTitle;
+            const resolvedOutcomeOptions = providedOutcomeOptions || resolvedMeta.outcomeOptions;
+            const resolvedOutcomeLabel =
+                resolvedMeta.outcomeLabel ||
+                marketInfo?.outcomeLabel ||
+                trade.outcomeLabel ||
+                "Yes";
 
             const newPos = new this.positionModel({
                 positionId,
@@ -556,8 +581,16 @@ export class PositionsService implements OnModuleInit {
                 assetAddress: targetAssetAddress,
                 marketSlug: marketInfo?.marketSlug || "market",
                 eventSlug: resolvedEventSlug,
-                marketQuestion: marketInfo?.marketQuestion || "Polymarket Question",
-                outcomeLabel: marketInfo?.outcomeLabel || "Yes",
+                ...(resolvedEventTitle ? { eventTitle: resolvedEventTitle } : {}),
+                ...(resolvedGroupItemTitle ? { groupItemTitle: resolvedGroupItemTitle } : {}),
+                ...(resolvedOutcomeOptions?.length
+                    ? { outcomeOptions: resolvedOutcomeOptions }
+                    : {}),
+                marketQuestion:
+                    marketInfo?.marketQuestion ||
+                    resolvedMeta.marketQuestion ||
+                    "Polymarket Question",
+                outcomeLabel: resolvedOutcomeLabel,
                 endDate: resolvedEndDate,
                 status: "OPEN",
                 totalShares: trade.shares,
@@ -593,7 +626,13 @@ export class PositionsService implements OnModuleInit {
                 existing.eventSlug,
                 marketInfo?.marketSlug || existing.marketSlug
             );
-            if (!existing.endDate || !existing.eventSlug || isCorruptedExistingSlug) {
+            const missingOptionContext = !existing.eventTitle || !existing.groupItemTitle;
+            if (
+                !existing.endDate ||
+                !existing.eventSlug ||
+                isCorruptedExistingSlug ||
+                missingOptionContext
+            ) {
                 const resolved = await this.resolveMarketMetadata(
                     trade.conditionId,
                     marketInfo?.marketSlug,
@@ -608,6 +647,76 @@ export class PositionsService implements OnModuleInit {
                 ) {
                     existing.eventSlug =
                         marketInfo?.eventSlug || trade.eventSlug || resolved.eventSlug;
+                }
+                if (
+                    !existing.eventTitle &&
+                    (marketInfo?.eventTitle || tradeMeta.eventTitle || resolved.eventTitle)
+                ) {
+                    existing.eventTitle =
+                        marketInfo?.eventTitle || tradeMeta.eventTitle || resolved.eventTitle;
+                }
+                if (
+                    !existing.groupItemTitle &&
+                    (marketInfo?.groupItemTitle ||
+                        tradeMeta.groupItemTitle ||
+                        resolved.groupItemTitle)
+                ) {
+                    existing.groupItemTitle =
+                        marketInfo?.groupItemTitle ||
+                        tradeMeta.groupItemTitle ||
+                        resolved.groupItemTitle;
+                }
+                if (
+                    (!existing.outcomeOptions || existing.outcomeOptions.length === 0) &&
+                    (marketInfo?.outcomeOptions ||
+                        tradeMeta.outcomeOptions ||
+                        resolved.outcomeOptions)
+                ) {
+                    existing.outcomeOptions =
+                        marketInfo?.outcomeOptions ||
+                        tradeMeta.outcomeOptions ||
+                        resolved.outcomeOptions;
+                }
+                if (
+                    resolved.outcomeLabel &&
+                    resolved.outcomeLabel.toLowerCase() !== existing.outcomeLabel.toLowerCase()
+                ) {
+                    existing.outcomeLabel = resolved.outcomeLabel;
+                }
+                if (
+                    !existing.eventTitle &&
+                    (marketInfo?.eventTitle || tradeMeta.eventTitle || resolved.eventTitle)
+                ) {
+                    existing.eventTitle =
+                        marketInfo?.eventTitle || tradeMeta.eventTitle || resolved.eventTitle;
+                }
+                if (
+                    !existing.groupItemTitle &&
+                    (marketInfo?.groupItemTitle ||
+                        tradeMeta.groupItemTitle ||
+                        resolved.groupItemTitle)
+                ) {
+                    existing.groupItemTitle =
+                        marketInfo?.groupItemTitle ||
+                        tradeMeta.groupItemTitle ||
+                        resolved.groupItemTitle;
+                }
+                if (
+                    (!existing.outcomeOptions || existing.outcomeOptions.length === 0) &&
+                    (marketInfo?.outcomeOptions ||
+                        tradeMeta.outcomeOptions ||
+                        resolved.outcomeOptions)
+                ) {
+                    existing.outcomeOptions =
+                        marketInfo?.outcomeOptions ||
+                        tradeMeta.outcomeOptions ||
+                        resolved.outcomeOptions;
+                }
+                if (
+                    resolved.outcomeLabel &&
+                    resolved.outcomeLabel.toLowerCase() !== existing.outcomeLabel.toLowerCase()
+                ) {
+                    existing.outcomeLabel = resolved.outcomeLabel;
                 }
             }
             savedDoc = await existing.save();
@@ -722,6 +831,11 @@ export class PositionsService implements OnModuleInit {
             eventSlug: doc.eventSlug ? String(doc.eventSlug) : undefined,
             marketQuestion: String(doc.marketQuestion),
             outcomeLabel: String(doc.outcomeLabel),
+            ...(doc.groupItemTitle ? { groupItemTitle: String(doc.groupItemTitle) } : {}),
+            ...(doc.eventTitle ? { eventTitle: String(doc.eventTitle) } : {}),
+            ...(Array.isArray(doc.outcomeOptions) && doc.outcomeOptions.length > 0
+                ? { outcomeOptions: doc.outcomeOptions.map(String) }
+                : {}),
             endDate: doc.endDate ? String(doc.endDate) : undefined,
             status: statusVal,
             closeReason: closeReasonVal as OpenPosition["closeReason"],

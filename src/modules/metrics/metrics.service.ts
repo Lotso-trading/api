@@ -12,6 +12,10 @@ import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
+    PolymarketMetadataService,
+    type PositionMetadataFields,
+} from "../../common/services/polymarket-metadata.service.ts";
+import {
     buildDryRunFilter,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
@@ -208,7 +212,9 @@ export class MetricsService {
         private readonly eventsGateway: EventsGateway,
         @Optional()
         @InjectModel(WhaleTradeModel.name)
-        private readonly whaleTradeModel?: Model<WhaleTradeDocument>
+        private readonly whaleTradeModel?: Model<WhaleTradeDocument>,
+        @Optional()
+        private readonly metadataService?: PolymarketMetadataService
     ) {
         if (typeof this.eventsGateway?.onBroadcast === "function") {
             this.eventsGateway.onBroadcast((evt: string) => {
@@ -442,7 +448,10 @@ export class MetricsService {
                         detectedTradeId: 1,
                         targetAddress: 1,
                         conditionId: 1,
+                        assetAddress: 1,
                         outcomeLabel: 1,
+                        groupItemTitle: 1,
+                        eventTitle: 1,
                         marketQuestion: 1,
                         side: 1,
                         executedPrice: 1,
@@ -465,7 +474,10 @@ export class MetricsService {
                 withOptionalSelect(this.positionModel.find({ status: "CLOSED", ...dryFilter }), {
                     _id: 0,
                     conditionId: 1,
+                    assetAddress: 1,
                     outcomeLabel: 1,
+                    groupItemTitle: 1,
+                    eventTitle: 1,
                     marketQuestion: 1,
                     targetAddress: 1,
                     status: 1,
@@ -488,7 +500,10 @@ export class MetricsService {
                     {
                         _id: 0,
                         conditionId: 1,
+                        assetAddress: 1,
                         outcomeLabel: 1,
+                        groupItemTitle: 1,
+                        eventTitle: 1,
                         marketQuestion: 1,
                         targetAddress: 1,
                         status: 1,
@@ -507,7 +522,10 @@ export class MetricsService {
                           detectedTradeId: 1,
                           targetAddress: 1,
                           conditionId: 1,
+                          assetAddress: 1,
                           marketQuestion: 1,
+                          eventTitle: 1,
+                          groupItemTitle: 1,
                           outcomeLabel: 1,
                           side: 1,
                           price: 1,
@@ -557,6 +575,19 @@ export class MetricsService {
             dryRun: isDryRun,
             simulatedBalanceUsdc: initialCapital,
         };
+
+        if (this.metadataService) {
+            this.metadataService.applyCachedMetadata(trades as unknown as PositionMetadataFields[]);
+            this.metadataService.applyCachedMetadata(
+                closedPositions as unknown as PositionMetadataFields[]
+            );
+            this.metadataService.applyCachedMetadata(
+                openPositions as unknown as PositionMetadataFields[]
+            );
+            this.metadataService.applyCachedMetadata(
+                whaleTrades as unknown as PositionMetadataFields[]
+            );
+        }
 
         const timelineTargets = targets as unknown as TimelineTargetDoc[];
         const rawPoints = buildPerformanceTimeline({

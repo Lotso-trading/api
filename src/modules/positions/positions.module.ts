@@ -15,6 +15,6 @@ import { PositionsService } from "./positions.service.ts";
     ],
     controllers: [PositionsController],
     providers: [PolymarketMetadataService, PositionsService],
-    exports: [PositionsService],
+    exports: [PositionsService, PolymarketMetadataService],
 })
 export class PositionsModule {}

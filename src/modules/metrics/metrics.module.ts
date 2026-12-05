@@ -5,6 +5,7 @@ import { PositionModel, PositionSchema } from "../../database/schemas/position.s
 import { TargetModel, TargetSchema } from "../../database/schemas/target.schema.ts";
 import { TradeModel, TradeSchema } from "../../database/schemas/trade.schema.ts";
 import { WhaleTradeModel, WhaleTradeSchema } from "../../database/schemas/whale-trade.schema.ts";
+import { PositionsModule } from "../positions/positions.module.ts";
 import { MetricsController } from "./metrics.controller.ts";
 import { MetricsService } from "./metrics.service.ts";
 
@@ -17,6 +18,7 @@ import { MetricsService } from "./metrics.service.ts";
             { name: ConfigModel.name, schema: ConfigSchema },
             { name: WhaleTradeModel.name, schema: WhaleTradeSchema },
         ]),
+        PositionsModule,
     ],
     controllers: [MetricsController],
     providers: [MetricsService],

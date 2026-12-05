@@ -30,6 +30,8 @@ export interface PerformancePoint {
     targetAlias?: string;
     marketQuestion?: string;
     outcomeLabel?: string;
+    groupItemTitle?: string;
+    eventTitle?: string;
     tradeStatus?: string;
     botAction?: WhaleTradeBotAction;
     rejectionReason?: string;
@@ -75,6 +77,8 @@ export interface TimelineTradeDoc {
     targetAddress: string;
     conditionId?: string;
     outcomeLabel?: string;
+    groupItemTitle?: string;
+    eventTitle?: string;
     marketQuestion?: string;
     side: "BUY" | "SELL";
     targetPrice?: number;
@@ -94,6 +98,8 @@ export interface TimelineTradeDoc {
 export interface TimelinePositionDoc {
     conditionId?: string;
     outcomeLabel?: string;
+    groupItemTitle?: string;
+    eventTitle?: string;
     marketQuestion?: string;
     targetAddress?: string;
     status?: string;
@@ -115,6 +121,8 @@ export interface TimelineWhaleTradeDoc {
     conditionId: string;
     marketQuestion?: string;
     outcomeLabel?: string;
+    groupItemTitle?: string;
+    eventTitle?: string;
     side: "BUY" | "SELL";
     price: number;
     sizeShares: number;
@@ -301,6 +309,8 @@ export function buildPerformanceTimeline(params: {
               targetAddress: string;
               marketQuestion?: string;
               outcomeLabel?: string;
+              groupItemTitle?: string;
+              eventTitle?: string;
               detectedTradeId?: string;
               tradeId?: string;
               rejectionCategory: RejectionCategory;
@@ -323,6 +333,8 @@ export function buildPerformanceTimeline(params: {
         targetAddress: string;
         conditionId?: string;
         outcomeLabel?: string;
+        groupItemTitle?: string;
+        eventTitle?: string;
         marketQuestion?: string;
         side: "BUY" | "SELL";
         price: number;
@@ -389,6 +401,8 @@ export function buildPerformanceTimeline(params: {
                 targetAddress: item.targetAddress,
                 marketQuestion: item.marketQuestion,
                 outcomeLabel: item.outcomeLabel,
+                ...(item.groupItemTitle ? { groupItemTitle: item.groupItemTitle } : {}),
+                ...(item.eventTitle ? { eventTitle: item.eventTitle } : {}),
                 detectedTradeId: item.detectedTradeId,
                 tradeId: item.tradeId,
                 rejectionCategory: category,
@@ -455,6 +469,8 @@ export function buildPerformanceTimeline(params: {
                 targetAddress: trade.targetAddress,
                 conditionId: trade.conditionId,
                 outcomeLabel: trade.outcomeLabel,
+                groupItemTitle: trade.groupItemTitle,
+                eventTitle: trade.eventTitle,
                 marketQuestion: trade.marketQuestion,
                 side: trade.side,
                 price: trade.executedPrice || trade.targetPrice || 0.5,
@@ -486,6 +502,8 @@ export function buildPerformanceTimeline(params: {
                 targetAddress: wt.targetAddress,
                 conditionId: wt.conditionId,
                 outcomeLabel: wt.outcomeLabel,
+                groupItemTitle: wt.groupItemTitle,
+                eventTitle: wt.eventTitle,
                 marketQuestion: wt.marketQuestion,
                 side: wt.side,
                 price: wt.intendedPrice ?? wt.price,
@@ -683,6 +701,10 @@ export function buildPerformanceTimeline(params: {
                 targetAlias: resolveAlias(targetAddr),
                 marketQuestion: evt.position.marketQuestion,
                 outcomeLabel: evt.position.outcomeLabel,
+                ...(evt.position.groupItemTitle
+                    ? { groupItemTitle: evt.position.groupItemTitle }
+                    : {}),
+                ...(evt.position.eventTitle ? { eventTitle: evt.position.eventTitle } : {}),
                 botPnlDeltaUsdc: round2(pnlDelta),
                 myCumulativePnlUsdc: round2(runningBotPnl),
                 botCumulativeInvestedUsdc: round2(runningBotInvested),
@@ -704,6 +726,8 @@ export function buildPerformanceTimeline(params: {
                 targetAlias: resolveAlias(evt.targetAddress),
                 marketQuestion: evt.marketQuestion,
                 outcomeLabel: evt.outcomeLabel,
+                ...(evt.groupItemTitle ? { groupItemTitle: evt.groupItemTitle } : {}),
+                ...(evt.eventTitle ? { eventTitle: evt.eventTitle } : {}),
                 rejectionCategory: evt.rejectionCategory,
                 resolutionStatus: evt.resolutionStatus,
                 potentialPnlUsdc: evt.potentialPnlDeltaUsdc,
@@ -747,6 +771,12 @@ export function buildPerformanceTimeline(params: {
                 targetAlias: resolveAlias(tr.targetAddress),
                 marketQuestion: tr.marketQuestion ?? wt?.marketQuestion,
                 outcomeLabel: tr.outcomeLabel ?? wt?.outcomeLabel,
+                ...((tr.groupItemTitle ?? wt?.groupItemTitle)
+                    ? { groupItemTitle: tr.groupItemTitle ?? wt?.groupItemTitle }
+                    : {}),
+                ...((tr.eventTitle ?? wt?.eventTitle)
+                    ? { eventTitle: tr.eventTitle ?? wt?.eventTitle }
+                    : {}),
                 tradeStatus: "FILLED",
                 botAction: "REPLICATED",
                 whaleShares,
@@ -785,6 +815,8 @@ export function buildPerformanceTimeline(params: {
                 targetAlias: resolveAlias(wt.targetAddress),
                 marketQuestion: wt.marketQuestion,
                 outcomeLabel: wt.outcomeLabel,
+                ...(wt.groupItemTitle ? { groupItemTitle: wt.groupItemTitle } : {}),
+                ...(wt.eventTitle ? { eventTitle: wt.eventTitle } : {}),
                 tradeStatus: isRejected ? "REJECTED" : "WHALE_ONLY",
                 botAction: wt.botAction,
                 rejectionReason: wt.rejectionReason,
@@ -828,6 +860,8 @@ export function buildPerformanceTimeline(params: {
                 targetAlias: resolveAlias(tr.targetAddress),
                 marketQuestion: tr.marketQuestion,
                 outcomeLabel: tr.outcomeLabel,
+                ...(tr.groupItemTitle ? { groupItemTitle: tr.groupItemTitle } : {}),
+                ...(tr.eventTitle ? { eventTitle: tr.eventTitle } : {}),
                 tradeStatus: "REJECTED",
                 botAction: "REJECTED",
                 rejectionReason: tr.rejectionReason,

@@ -10,6 +10,12 @@ import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { TradesService } from "./trades.service.ts";
 
+const ExtendedExecutedTradeSchema = ExecutedTradeSchema.extend({
+    groupItemTitle: z.string().trim().optional(),
+    eventTitle: z.string().trim().optional(),
+    outcomeOptions: z.array(z.string()).optional(),
+});
+
 export const TradeExistsQuerySchema = z.object({
     detectedTradeId: z.string().trim().min(1).max(200).optional(),
     transactionHash: z.string().trim().min(1).max(128).optional(),
@@ -50,7 +56,7 @@ export class TradesController {
     @AllowedRoles("bot")
     @Post()
     async recordTrade(
-        @Body(new ZodValidationPipe(ExecutedTradeSchema)) trade: ExecutedTrade
+        @Body(new ZodValidationPipe(ExtendedExecutedTradeSchema)) trade: ExecutedTrade
     ): Promise<ExecutedTrade> {
         return await this.tradesService.recordTrade(trade);
     }

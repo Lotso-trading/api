@@ -33,6 +33,15 @@ export class TradeModel {
     @Prop({ required: false })
     outcomeLabel?: string;
 
+    @Prop({ required: false, trim: true })
+    groupItemTitle?: string;
+
+    @Prop({ required: false, trim: true })
+    eventTitle?: string;
+
+    @Prop({ required: false, type: [String] })
+    outcomeOptions?: string[];
+
     @Prop({ required: false })
     endDate?: string;
 
