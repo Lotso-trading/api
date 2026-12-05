@@ -240,12 +240,14 @@ export class PositionsService implements OnModuleInit {
             return null;
         }
 
+        const mapped = this.mapToPosition(updatedDoc.toObject());
         this.eventsGateway.broadcast("position:closed", {
             conditionId: updatedDoc.conditionId,
             positionId: updatedDoc.positionId,
             closeReason: dto.closeReason,
             settledPayoutUsdc,
             realizedPnlUsdc,
+            position: mapped,
         });
 
         const targetOutcome: "WIN" | "LOSS" | "CANCELLED" = isCancelled
@@ -260,7 +262,6 @@ export class PositionsService implements OnModuleInit {
             targetOutcome
         );
 
-        const mapped = this.mapToPosition(updatedDoc.toObject());
         const alias = await this.getTargetAlias(updatedDoc.targetAddress);
         void this.discordNotifier
             .sendClosedPositionAlert(mapped, alias)
@@ -414,6 +415,7 @@ export class PositionsService implements OnModuleInit {
             positionId: mapped.id,
             txHash,
             settledPayoutUsdc: mapped.settledPayoutUsdc,
+            position: mapped,
         });
 
         return mapped;
@@ -658,12 +660,14 @@ export class PositionsService implements OnModuleInit {
 
             if (!updated) return null;
 
+            const mapped = this.mapToPosition(updated.toObject());
             this.eventsGateway.broadcast("position:closed", {
                 conditionId: trade.conditionId,
                 positionId: updated.positionId,
                 closeReason: "WHALE_SELL",
                 settledPayoutUsdc: proceeds,
                 realizedPnlUsdc: updated.realizedPnlUsdc,
+                position: mapped,
             });
 
             await this.updateTargetClosedStats(
@@ -672,7 +676,6 @@ export class PositionsService implements OnModuleInit {
                 (updated.realizedPnlUsdc ?? 0) > 0 ? "WIN" : "LOSS"
             );
 
-            const mapped = this.mapToPosition(updated.toObject());
             const alias = await this.getTargetAlias(updated.targetAddress);
             void this.discordNotifier
                 .sendClosedPositionAlert(mapped, alias)

@@ -4,6 +4,7 @@ import { AuthGuard } from "./common/guards/auth.guard.ts";
 import { DatabaseModule } from "./database/database.module.ts";
 import { AuthModule } from "./modules/auth/auth.module.ts";
 import { ConfigModule } from "./modules/config/config.module.ts";
+import { DashboardWsModule } from "./modules/gateway/dashboard-ws.module.ts";
 import { EventsModule } from "./modules/gateway/events.module.ts";
 import { MetricsModule } from "./modules/metrics/metrics.module.ts";
 import { NotificationsModule } from "./modules/notifications/notifications.module.ts";
@@ -26,6 +27,7 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
         PositionsModule,
         ConfigModule,
         MetricsModule,
+        DashboardWsModule,
     ],
     providers: [
         {

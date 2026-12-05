@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import {
+    HttpException,
     Inject,
     Injectable,
     type OnModuleDestroy,
@@ -7,6 +8,7 @@ import {
     Optional,
 } from "@nestjs/common";
 import { WebSocket, WebSocketServer } from "ws";
+import { ZodError } from "zod";
 import type { AuthRole } from "../../common/decorators/auth.decorator.ts";
 import { extractBearerToken, extractCookieValue } from "../../common/utils/jwt.util.ts";
 import { AUTH_COOKIE_NAME, parseCorsAllowedOrigins } from "../../config/env.config.ts";
@@ -14,6 +16,37 @@ import { AuthService } from "../auth/auth.service.ts";
 
 const WS_MAX_PAYLOAD_BYTES = 64 * 1024;
 const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+const BOT_RELEVANT_EVENTS = new Set([
+    "target:created",
+    "target:updated",
+    "target:deleted",
+    "config:updated",
+    "position:closed",
+    "bot:check-resolutions",
+]);
+
+export type WsRpcHandler = (data: unknown, socket: WebSocket) => Promise<unknown> | unknown;
+
+function formatWsRpcError(err: unknown): { code: string; message: string } {
+    if (err instanceof ZodError) {
+        const message = err.issues.map((i) => i.message).join(" | ") || "Requête invalide";
+        return { code: "VALIDATION_ERROR", message };
+    }
+    if (err instanceof HttpException) {
+        const response = err.getResponse();
+        let message = err.message;
+        if (typeof response === "string") {
+            message = response;
+        } else if (response && typeof response === "object" && "message" in response) {
+            const raw = (response as { message?: unknown }).message;
+            if (Array.isArray(raw)) message = raw.join(", ");
+            else if (typeof raw === "string") message = raw;
+        }
+        return { code: err.name || "HTTP_EXCEPTION", message };
+    }
+    console.error("[EventsGateway] Erreur RPC WebSocket interne:", err);
+    return { code: "INTERNAL_SERVER_ERROR", message: "Une erreur interne est survenue" };
+}
 
 function readHeaderValue(
     headers: Record<string, string | string[] | undefined>,
@@ -77,10 +110,17 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         Deno.env.get("WS_PORT") !== undefined ? Number(Deno.env.get("WS_PORT")) : 3001;
     private readonly host = Deno.env.get("WS_HOST")?.trim() || "0.0.0.0";
     private readonly botSockets = new Set<WebSocket>();
+    private readonly dashboardSockets = new Set<WebSocket>();
     private readonly botPresenceListeners = new Set<(isOnline: boolean) => void>();
     private readonly botVersionListeners = new Set<(version: string | null) => void>();
     private readonly botDryRunListeners = new Set<(dryRun: boolean | null) => void>();
-    private readonly broadcastListeners = new Set<(event: string) => void>();
+    private readonly broadcastListeners = new Set<(event: string, payload: unknown) => void>();
+    private readonly dashboardConnectListeners = new Set<(socket: WebSocket) => void>();
+    private readonly dashboardSubscribeListeners = new Set<
+        (socket: WebSocket, subscription: Record<string, unknown>) => void
+    >();
+    private readonly rpcHandlers = new Map<string, WsRpcHandler>();
+    private readonly dashboardSubscriptions = new WeakMap<WebSocket, Record<string, unknown>>();
     private readonly verifiedRequestRoles = new WeakMap<IncomingMessage, AuthRole>();
     private readonly socketRoles = new WeakMap<WebSocket, AuthRole>();
     private readonly aliveSockets = new WeakMap<WebSocket, boolean>();
@@ -95,8 +135,55 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         private readonly authService?: AuthService
     ) {}
 
-    onBroadcast(listener: (event: string) => void): void {
+    onBroadcast(listener: (event: string, payload: unknown) => void): void {
         this.broadcastListeners.add(listener);
+    }
+
+    onDashboardConnect(listener: (socket: WebSocket) => void): void {
+        this.dashboardConnectListeners.add(listener);
+    }
+
+    onDashboardSubscribe(
+        listener: (socket: WebSocket, subscription: Record<string, unknown>) => void
+    ): void {
+        this.dashboardSubscribeListeners.add(listener);
+    }
+
+    registerRpcHandler(action: string, handler: WsRpcHandler): void {
+        this.rpcHandlers.set(action, handler);
+    }
+
+    hasConnectedDashboards(): boolean {
+        return this.dashboardSockets.size > 0;
+    }
+
+    getDashboardClients(): Array<{ socket: WebSocket; subscription: Record<string, unknown> }> {
+        const list: Array<{ socket: WebSocket; subscription: Record<string, unknown> }> = [];
+        for (const socket of this.dashboardSockets) {
+            if (socket.readyState === WebSocket.OPEN) {
+                list.push({
+                    socket,
+                    subscription: this.dashboardSubscriptions.get(socket) ?? {},
+                });
+            }
+        }
+        return list;
+    }
+
+    sendToSocket(socket: WebSocket, event: string, payload: unknown): boolean {
+        if (socket.readyState !== WebSocket.OPEN) return false;
+        socket.send(JSON.stringify({ event, data: payload, timestamp: Date.now() }));
+        return true;
+    }
+
+    sendToDashboards(event: string, payload: unknown): void {
+        if (this.dashboardSockets.size === 0) return;
+        const message = JSON.stringify({ event, data: payload, timestamp: Date.now() });
+        for (const client of this.dashboardSockets) {
+            if (client.readyState === WebSocket.OPEN) {
+                client.send(message);
+            }
+        }
     }
 
     onBotPresenceChange(listener: (isOnline: boolean) => void): void {
@@ -286,7 +373,21 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                     this.aliveSockets.set(socket, true);
                 });
 
+                if (authenticatedRole === "dashboard") {
+                    this.dashboardSockets.add(socket);
+                }
+
                 socket.send(JSON.stringify({ event: "connected", timestamp: Date.now() }));
+
+                if (authenticatedRole === "dashboard") {
+                    for (const listener of this.dashboardConnectListeners) {
+                        try {
+                            listener(socket);
+                        } catch (err: unknown) {
+                            console.warn("[EventsGateway] Erreur listener dashboardConnect:", err);
+                        }
+                    }
+                }
 
                 const url = new URL(req.url || "", `http://localhost:${this.getBoundPort()}`);
                 const isBotByUrl = url.searchParams.get("role") === "bot";
@@ -310,6 +411,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                             role?: string;
                             version?: string;
                             dryRun?: boolean;
+                            requestId?: unknown;
+                            action?: unknown;
+                            data?: unknown;
                         };
                         if (data?.event === "bot:identify" || data?.role === "bot") {
                             if (this.socketRoles.get(socket) !== "bot") {
@@ -326,6 +430,87 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                 this.setBotDryRun(data.dryRun);
                             }
                             this.registerBotSocket(socket);
+                            return;
+                        }
+
+                        if (data?.event === "ws:request") {
+                            if (this.socketRoles.get(socket) !== "dashboard") {
+                                socket.close(1008, "Forbidden");
+                                return;
+                            }
+                            const requestId =
+                                typeof data.requestId === "string" ? data.requestId.trim() : "";
+                            const action =
+                                typeof data.action === "string" ? data.action.trim() : "";
+                            if (!requestId || !action) {
+                                return;
+                            }
+                            const handler = this.rpcHandlers.get(action);
+                            if (!handler) {
+                                socket.send(
+                                    JSON.stringify({
+                                        event: "ws:response",
+                                        requestId,
+                                        ok: false,
+                                        error: {
+                                            code: "NOT_FOUND",
+                                            message: `Action WebSocket inconnue: ${action}`,
+                                        },
+                                    })
+                                );
+                                return;
+                            }
+                            void Promise.resolve()
+                                .then(() => handler(data.data, socket))
+                                .then((result) => {
+                                    if (socket.readyState === WebSocket.OPEN) {
+                                        socket.send(
+                                            JSON.stringify({
+                                                event: "ws:response",
+                                                requestId,
+                                                ok: true,
+                                                data: result,
+                                            })
+                                        );
+                                    }
+                                })
+                                .catch((err: unknown) => {
+                                    if (socket.readyState === WebSocket.OPEN) {
+                                        socket.send(
+                                            JSON.stringify({
+                                                event: "ws:response",
+                                                requestId,
+                                                ok: false,
+                                                error: formatWsRpcError(err),
+                                            })
+                                        );
+                                    }
+                                });
+                            return;
+                        }
+
+                        if (data?.event === "ws:subscribe") {
+                            if (this.socketRoles.get(socket) !== "dashboard") {
+                                socket.close(1008, "Forbidden");
+                                return;
+                            }
+                            const sub =
+                                data.data &&
+                                typeof data.data === "object" &&
+                                !Array.isArray(data.data)
+                                    ? (data.data as Record<string, unknown>)
+                                    : {};
+                            this.dashboardSubscriptions.set(socket, sub);
+                            for (const listener of this.dashboardSubscribeListeners) {
+                                try {
+                                    listener(socket, sub);
+                                } catch (err: unknown) {
+                                    console.warn(
+                                        "[EventsGateway] Erreur listener dashboardSubscribe:",
+                                        err
+                                    );
+                                }
+                            }
                         }
                     } catch (_err: unknown) {
                         // Ignoré
@@ -333,10 +518,12 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 });
 
                 socket.on("close", () => {
+                    this.dashboardSockets.delete(socket);
                     this.unregisterBotSocket(socket);
                 });
 
                 socket.on("error", () => {
+                    this.dashboardSockets.delete(socket);
                     this.unregisterBotSocket(socket);
                 });
             });
@@ -381,6 +568,8 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
             clearInterval(this.heartbeatTimer);
             this.heartbeatTimer = null;
         }
+        this.dashboardSockets.clear();
+        this.botSockets.clear();
         if (this.wss) {
             this.wss.close();
             this.wss = null;
@@ -402,14 +591,16 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
 
     broadcast(event: string, payload: unknown): void {
         for (const listener of this.broadcastListeners) {
-            listener(event);
+            listener(event, payload);
         }
         if (!this.wss) return;
         const message = JSON.stringify({ event, data: payload, timestamp: Date.now() });
+        const sendToBot = BOT_RELEVANT_EVENTS.has(event);
         for (const client of this.wss.clients) {
-            if (client.readyState === WebSocket.OPEN) {
-                client.send(message);
-            }
+            if (client.readyState !== WebSocket.OPEN) continue;
+            const role = this.socketRoles.get(client);
+            if (!sendToBot && role === "bot") continue;
+            client.send(message);
         }
     }
 }
