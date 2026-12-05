@@ -27,8 +27,8 @@ import {
 } from "../../common/utils/position-stats.util.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
-import { EventsGateway } from "../gateway/events.gateway.ts";
-import { DiscordNotifierService } from "../notifications/discord-notifier.service.ts";
+import type { EventsGateway } from "../gateway/events.gateway.ts";
+import type { DiscordNotifierService } from "../notifications/discord-notifier.service.ts";
 
 @Injectable()
 export class PositionsService implements OnModuleInit {
