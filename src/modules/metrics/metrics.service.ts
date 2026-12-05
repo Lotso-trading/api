@@ -603,7 +603,7 @@ export class MetricsService {
     }
 
     async getPerformanceHistory(): Promise<PerformancePoint[]> {
-        const base = await this.computePerformanceBaseData();
+        const base = await this.getCachedPerformanceBase();
         return base.rawPoints;
     }
 

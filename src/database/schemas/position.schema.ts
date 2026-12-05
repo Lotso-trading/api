@@ -93,3 +93,12 @@ PositionSchema.index(
     { unique: true, partialFilterExpression: { status: "OPEN" } }
 );
 PositionSchema.index({ targetAddress: 1, updatedAt: -1 });
+PositionSchema.index({ status: 1, isDryRun: 1, closedAt: -1, updatedAt: -1 });
+PositionSchema.index({ isDryRun: 1, status: 1, totalShares: 1, updatedAt: -1 });
+PositionSchema.index({
+    status: 1,
+    closeReason: 1,
+    settleTxHash: 1,
+    isDryRun: 1,
+    updatedAt: -1,
+});

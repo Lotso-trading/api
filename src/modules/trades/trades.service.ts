@@ -115,7 +115,7 @@ export class TradesService {
             typeof isDryRun === "boolean" ? isDryRun : resolveEffectiveDryRun(this.eventsGateway);
         const filter: Record<string, unknown> = {
             $or: orClauses,
-            status: { $in: ["FILLED", "PENDING"] },
+            status: { $in: ["FILLED", "EXECUTING", "VALIDATED"] },
             ...buildDryRunFilter(effectiveDryRun),
         };
 

@@ -7,6 +7,10 @@ import { Injectable } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
+import {
     type WhaleTradeDocument,
     WhaleTradeModel,
 } from "../../database/schemas/whale-trade.schema.ts";
@@ -54,8 +58,9 @@ export class WhaleTradesService {
     }
 
     async findUnresolvedMarkets(limit = 30): Promise<UnresolvedWhaleTradeMarket[]> {
+        const dryFilter = buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
         const docs = await this.whaleTradeModel
-            .find({ resolutionStatus: "OPEN" })
+            .find({ resolutionStatus: "OPEN", ...dryFilter })
             .sort({ detectedAt: -1 })
             .limit(Math.max(limit * 4, 100))
             .lean()
@@ -91,17 +96,60 @@ export class WhaleTradesService {
     ): Promise<{ updatedCount: number }> {
         let updatedCount = 0;
 
+        const closedConditionIds = Array.from(
+            new Set(
+                input.items
+                    .filter((item) =>
+                        Boolean(item.conditionId && item.isClosed && item.resolutionType)
+                    )
+                    .map((item) => item.conditionId)
+            )
+        );
+
+        const openDocsByCondition = new Map<
+            string,
+            Array<{
+                _id?: unknown;
+                conditionId?: unknown;
+                outcomeLabel?: string;
+                endDate?: string;
+            }>
+        >();
+
+        if (closedConditionIds.length > 0) {
+            const allOpenDocs = await this.whaleTradeModel
+                .find({
+                    conditionId: { $in: closedConditionIds },
+                    resolutionStatus: "OPEN",
+                })
+                .lean()
+                .exec();
+
+            for (const doc of allOpenDocs) {
+                const cid = String(doc.conditionId || "");
+                const existing = openDocsByCondition.get(cid);
+                if (existing) {
+                    existing.push(doc);
+                } else {
+                    openDocsByCondition.set(cid, [doc]);
+                }
+            }
+        }
+
+        const updateOneOps: Array<{
+            filter: Record<string, unknown>;
+            update: { $set: Record<string, unknown> };
+        }> = [];
+        const updateManyOps: Array<{
+            filter: Record<string, unknown>;
+            update: { $set: Record<string, unknown> };
+        }> = [];
+
         for (const item of input.items) {
             if (!item.conditionId) continue;
 
             if (item.isClosed && item.resolutionType) {
-                const openDocs = await this.whaleTradeModel
-                    .find({
-                        conditionId: item.conditionId,
-                        resolutionStatus: "OPEN",
-                    })
-                    .lean()
-                    .exec();
+                const openDocs = openDocsByCondition.get(item.conditionId) ?? [];
 
                 for (const doc of openDocs) {
                     const resolvedAt = item.resolvedAt ?? Date.now();
@@ -112,9 +160,9 @@ export class WhaleTradesService {
                             continue;
                         }
                         const cancelPayout = item.payoutPricePerShare ?? 0.5;
-                        const res = await this.whaleTradeModel.updateOne(
-                            { _id: doc._id, resolutionStatus: "OPEN" },
-                            {
+                        updateOneOps.push({
+                            filter: { _id: doc._id, resolutionStatus: "OPEN" },
+                            update: {
                                 $set: {
                                     resolutionStatus: "RESOLVED_CANCELLED",
                                     payoutPricePerShare: cancelPayout,
@@ -124,17 +172,16 @@ export class WhaleTradesService {
                                         : {}),
                                     resolvedAt,
                                 },
-                            }
-                        );
-                        updatedCount += res.modifiedCount ?? 0;
+                            },
+                        });
                     } else if (item.winningOutcome) {
                         const docOutcome = (doc.outcomeLabel || "Yes").trim().toLowerCase();
                         const winningNorm = item.winningOutcome.trim().toLowerCase();
                         const isWin = docOutcome === winningNorm;
                         const payout = isWin ? 1.0 : 0.0;
-                        const res = await this.whaleTradeModel.updateOne(
-                            { _id: doc._id, resolutionStatus: "OPEN" },
-                            {
+                        updateOneOps.push({
+                            filter: { _id: doc._id, resolutionStatus: "OPEN" },
+                            update: {
                                 $set: {
                                     resolutionStatus: isWin ? "RESOLVED_WIN" : "RESOLVED_LOSS",
                                     resolvedOutcome: item.winningOutcome,
@@ -145,9 +192,8 @@ export class WhaleTradesService {
                                         : {}),
                                     resolvedAt,
                                 },
-                            }
-                        );
-                        updatedCount += res.modifiedCount ?? 0;
+                            },
+                        });
                     }
                 }
                 continue;
@@ -170,11 +216,34 @@ export class WhaleTradesService {
                     filter.outcomeLabel = item.outcomeLabel;
                 }
 
-                const res = await this.whaleTradeModel.updateMany(filter, {
-                    $set: {
-                        currentMarketPrice: item.currentMarketPrice,
+                updateManyOps.push({
+                    filter,
+                    update: {
+                        $set: {
+                            currentMarketPrice: item.currentMarketPrice,
+                        },
                     },
                 });
+            }
+        }
+
+        if (
+            (updateOneOps.length > 0 || updateManyOps.length > 0) &&
+            typeof (this.whaleTradeModel as unknown as { bulkWrite?: unknown }).bulkWrite ===
+                "function"
+        ) {
+            const bulkRes = await this.whaleTradeModel.bulkWrite([
+                ...updateOneOps.map((op) => ({ updateOne: op })),
+                ...updateManyOps.map((op) => ({ updateMany: op })),
+            ]);
+            updatedCount += bulkRes.modifiedCount ?? 0;
+        } else {
+            for (const op of updateOneOps) {
+                const res = await this.whaleTradeModel.updateOne(op.filter, op.update);
+                updatedCount += res.modifiedCount ?? 0;
+            }
+            for (const op of updateManyOps) {
+                const res = await this.whaleTradeModel.updateMany(op.filter, op.update);
                 updatedCount += res.modifiedCount ?? 0;
             }
         }

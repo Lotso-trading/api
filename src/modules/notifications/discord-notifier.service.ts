@@ -11,6 +11,7 @@ export class DiscordNotifierService {
     private readonly webhookUrl?: string;
     private readonly notifiedPositions = new Map<string, number>();
     private readonly dedupTtlMs = 10 * 60 * 1000; // 10 minutes
+    private readonly maxDedupEntries = 2000;
 
     constructor() {
         this.webhookUrl =
@@ -43,6 +44,12 @@ export class DiscordNotifierService {
         }
 
         if (dedupKey) {
+            if (this.notifiedPositions.size >= this.maxDedupEntries) {
+                const oldestKey = this.notifiedPositions.keys().next().value;
+                if (oldestKey !== undefined) {
+                    this.notifiedPositions.delete(oldestKey);
+                }
+            }
             this.notifiedPositions.set(dedupKey, now);
         }
 

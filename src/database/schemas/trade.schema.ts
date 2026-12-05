@@ -90,7 +90,7 @@ export class TradeModel {
     @Prop({ required: false })
     intendedShares?: number;
 
-    @Prop({ required: true, default: false })
+    @Prop({ required: true, default: false, index: true })
     isDryRun!: boolean;
 
     @Prop({ required: true, index: true })
@@ -102,3 +102,7 @@ export const TradeSchema = SchemaFactory.createForClass(TradeModel);
 // Index composés obligatoires
 TradeSchema.index({ targetAddress: 1, executedAt: -1 });
 TradeSchema.index({ conditionId: 1, side: 1, status: 1 });
+TradeSchema.index({ isDryRun: 1, status: 1, executedAt: -1 });
+TradeSchema.index({ isDryRun: 1, executedAt: -1 });
+TradeSchema.index({ detectedTradeId: 1, isDryRun: 1, status: 1 });
+TradeSchema.index({ transactionHash: 1, isDryRun: 1, status: 1 }, { sparse: true });

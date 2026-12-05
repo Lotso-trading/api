@@ -262,7 +262,11 @@ export class PositionsService implements OnModuleInit {
 
         const mapped = this.mapToPosition(updatedDoc.toObject());
         const alias = await this.getTargetAlias(updatedDoc.targetAddress);
-        await this.discordNotifier.sendClosedPositionAlert(mapped, alias);
+        void this.discordNotifier
+            .sendClosedPositionAlert(mapped, alias)
+            .catch((err: unknown) =>
+                console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err)
+            );
 
         return mapped;
     }
@@ -278,7 +282,8 @@ export class PositionsService implements OnModuleInit {
             .lean()
             .exec();
 
-        await this.metadataService.enrichPositionsMetadata(docs, this.positionModel);
+        this.metadataService.applyCachedMetadata(docs);
+        this.metadataService.scheduleBackgroundEnrichment(docs, this.positionModel);
         return docs.map((doc) => this.mapToPosition(doc));
     }
 
@@ -290,7 +295,8 @@ export class PositionsService implements OnModuleInit {
             .lean()
             .exec();
 
-        await this.metadataService.enrichPositionsMetadata(docs, this.positionModel);
+        this.metadataService.applyCachedMetadata(docs);
+        this.metadataService.scheduleBackgroundEnrichment(docs, this.positionModel);
         return docs.map((doc) => this.mapToPosition(doc));
     }
 
@@ -470,7 +476,8 @@ export class PositionsService implements OnModuleInit {
         ]);
 
         const rawItems = (aggregationResult?.items || []) as PositionDocument[];
-        await this.metadataService.enrichPositionsMetadata(rawItems, this.positionModel);
+        this.metadataService.applyCachedMetadata(rawItems);
+        this.metadataService.scheduleBackgroundEnrichment(rawItems, this.positionModel);
 
         const totals = formatClosedPositionsTotals(
             aggregationResult?.stats?.[0] as RawClosedStatsDoc | undefined
@@ -667,7 +674,11 @@ export class PositionsService implements OnModuleInit {
 
             const mapped = this.mapToPosition(updated.toObject());
             const alias = await this.getTargetAlias(updated.targetAddress);
-            await this.discordNotifier.sendClosedPositionAlert(mapped, alias);
+            void this.discordNotifier
+                .sendClosedPositionAlert(mapped, alias)
+                .catch((err: unknown) =>
+                    console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err)
+                );
             return null;
         }
 

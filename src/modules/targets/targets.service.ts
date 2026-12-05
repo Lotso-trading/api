@@ -8,6 +8,10 @@ import { BadRequestException, Injectable, NotFoundException } from "@nestjs/comm
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
+import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
 import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
@@ -45,8 +49,9 @@ export class TargetsService {
     private async getTargetsStatsAggregated(): Promise<Map<string, AggregatedTargetStats>> {
         const statsMap = new Map<string, AggregatedTargetStats>();
         try {
+            const dryFilter = buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
             const results = await this.positionModel.aggregate([
-                { $match: { status: "CLOSED" } },
+                { $match: { status: "CLOSED", ...dryFilter } },
                 {
                     $group: {
                         _id: { $toLower: "$targetAddress" },

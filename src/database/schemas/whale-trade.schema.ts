@@ -64,7 +64,7 @@ export class WhaleTradeModel {
     })
     source!: "POLYMARKET_API" | "POLYGON_RPC";
 
-    @Prop({ required: true, default: true })
+    @Prop({ required: true, default: true, index: true })
     isDryRun!: boolean;
 
     @Prop({
@@ -132,3 +132,5 @@ export const WhaleTradeSchema = SchemaFactory.createForClass(WhaleTradeModel);
 
 WhaleTradeSchema.index({ targetAddress: 1, detectedAt: -1 });
 WhaleTradeSchema.index({ resolutionStatus: 1, conditionId: 1 });
+WhaleTradeSchema.index({ isDryRun: 1, detectedAt: 1 });
+WhaleTradeSchema.index({ resolutionStatus: 1, isDryRun: 1, detectedAt: -1 });
