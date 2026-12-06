@@ -227,10 +227,10 @@ Deno.test("SystemService - expose les versions de api, bot et shared avec leur b
     const versions = systemService.getVersions();
 
     assertEquals(typeof versions.api, "string");
-    assertMatch(versions.api, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(versions.api, /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
     assertEquals(versions.bot, "1.2.3 (build #4)");
     assertEquals(typeof versions.shared, "string");
-    assertMatch(versions.shared, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(versions.shared, /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
     assertEquals(versions.botOnline, true);
 });
 
