@@ -1,35 +1,67 @@
 import {
     type ExecutedTrade,
     ExecutedTradeSchema,
-    type PaginationQuery,
-    PaginationQuerySchema,
+    type TradesQuery,
+    TradesQuerySchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Post, Query, UsePipes } from "@nestjs/common";
+import { Body, Controller, Get, Post, Query } from "@nestjs/common";
+import { z } from "zod";
+import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { TradesService } from "./trades.service.ts";
+
+const ExtendedExecutedTradeSchema = ExecutedTradeSchema.extend({
+    groupItemTitle: z.string().trim().optional(),
+    eventTitle: z.string().trim().optional(),
+    outcomeOptions: z.array(z.string()).optional(),
+});
+
+export const TradeExistsQuerySchema = z.object({
+    detectedTradeId: z.string().trim().min(1).max(200).optional(),
+    transactionHash: z.string().trim().min(1).max(128).optional(),
+    isDryRun: z.enum(["true", "false"]).optional(),
+});
+export type TradeExistsQuery = z.infer<typeof TradeExistsQuerySchema>;
 
 @Controller("trades")
 export class TradesController {
     constructor(private readonly tradesService: TradesService) {}
 
+    @AllowedRoles("dashboard", "bot")
+    @Get("exists")
+    async hasExecutedTrade(
+        @Query(new ZodValidationPipe(TradeExistsQuerySchema)) query: TradeExistsQuery
+    ): Promise<{ exists: boolean }> {
+        const isDryRunFilter =
+            query.isDryRun === "false" ? false : query.isDryRun === "true" ? true : undefined;
+        return await this.tradesService.hasExecutedTrade(
+            query.detectedTradeId,
+            query.transactionHash,
+            isDryRunFilter
+        );
+    }
+
+    @AllowedRoles("dashboard", "bot")
     @Get()
-    async findAll(
-        @Query(new ZodValidationPipe(PaginationQuerySchema)) query: PaginationQuery
-    ): Promise<{
+    async findAll(@Query(new ZodValidationPipe(TradesQuerySchema)) query: TradesQuery): Promise<{
         items: ExecutedTrade[];
         total: number;
         page: number;
         limit: number;
+        totalPages: number;
     }> {
         return await this.tradesService.findAll(query);
     }
 
+    @AllowedRoles("bot")
     @Post()
-    @UsePipes(new ZodValidationPipe(ExecutedTradeSchema))
-    async recordTrade(@Body() trade: ExecutedTrade): Promise<ExecutedTrade> {
+    async recordTrade(
+        @Body(new ZodValidationPipe(ExtendedExecutedTradeSchema)) trade: ExecutedTrade
+    ): Promise<ExecutedTrade> {
         return await this.tradesService.recordTrade(trade);
     }
 
+    @AllowedRoles("dashboard")
     @Post("reset-simulation")
     async resetSimulation(): Promise<{ success: boolean; deletedTradesCount: number }> {
         return await this.tradesService.resetSimulation();

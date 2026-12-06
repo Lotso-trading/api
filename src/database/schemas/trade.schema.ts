@@ -1,4 +1,4 @@
-import type { TradeSide, TradeStatus } from "@lotso-trading/shared";
+import type { RejectionCategory, TradeSide, TradeStatus } from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
 
@@ -18,6 +18,9 @@ export class TradeModel {
     @Prop({ required: true, index: true })
     conditionId!: string;
 
+    @Prop({ required: false, lowercase: true, trim: true })
+    assetAddress?: string;
+
     @Prop({ required: false })
     marketSlug?: string;
 
@@ -29,6 +32,15 @@ export class TradeModel {
 
     @Prop({ required: false })
     outcomeLabel?: string;
+
+    @Prop({ required: false, trim: true })
+    groupItemTitle?: string;
+
+    @Prop({ required: false, trim: true })
+    eventTitle?: string;
+
+    @Prop({ required: false, type: [String] })
+    outcomeOptions?: string[];
 
     @Prop({ required: false })
     endDate?: string;
@@ -68,7 +80,26 @@ export class TradeModel {
     @Prop({ required: false })
     rejectionReason?: string;
 
-    @Prop({ required: true, default: false })
+    @Prop({
+        required: false,
+        type: String,
+        enum: ["CAPITAL_BALANCE", "SLIPPAGE", "RISK_LIMITS", "COOLDOWN_PRICE", "OTHER"],
+    })
+    rejectionCategory?: RejectionCategory;
+
+    @Prop({ required: false })
+    whaleShares?: number;
+
+    @Prop({ required: false })
+    whaleSizeUsdc?: number;
+
+    @Prop({ required: false })
+    intendedOrderUsdc?: number;
+
+    @Prop({ required: false })
+    intendedShares?: number;
+
+    @Prop({ required: true, default: false, index: true })
     isDryRun!: boolean;
 
     @Prop({ required: true, index: true })
@@ -80,3 +111,7 @@ export const TradeSchema = SchemaFactory.createForClass(TradeModel);
 // Index composés obligatoires
 TradeSchema.index({ targetAddress: 1, executedAt: -1 });
 TradeSchema.index({ conditionId: 1, side: 1, status: 1 });
+TradeSchema.index({ isDryRun: 1, status: 1, executedAt: -1 });
+TradeSchema.index({ isDryRun: 1, executedAt: -1 });
+TradeSchema.index({ detectedTradeId: 1, isDryRun: 1, status: 1 });
+TradeSchema.index({ transactionHash: 1, isDryRun: 1, status: 1 }, { sparse: true });

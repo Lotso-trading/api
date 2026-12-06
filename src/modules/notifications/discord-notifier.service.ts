@@ -11,6 +11,7 @@ export class DiscordNotifierService {
     private readonly webhookUrl?: string;
     private readonly notifiedPositions = new Map<string, number>();
     private readonly dedupTtlMs = 10 * 60 * 1000; // 10 minutes
+    private readonly maxDedupEntries = 2000;
 
     constructor() {
         this.webhookUrl =
@@ -43,6 +44,12 @@ export class DiscordNotifierService {
         }
 
         if (dedupKey) {
+            if (this.notifiedPositions.size >= this.maxDedupEntries) {
+                const oldestKey = this.notifiedPositions.keys().next().value;
+                if (oldestKey !== undefined) {
+                    this.notifiedPositions.delete(oldestKey);
+                }
+            }
             this.notifiedPositions.set(dedupKey, now);
         }
 
@@ -52,7 +59,7 @@ export class DiscordNotifierService {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(8000),
             });
 
             if (!res.ok) {
@@ -72,7 +79,7 @@ export class DiscordNotifierService {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(8000),
             });
 
             if (!res.ok) {

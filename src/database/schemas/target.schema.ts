@@ -1,4 +1,4 @@
-import type { TargetTraderStats } from "@lotso-trading/shared";
+import type { SizingMode, TargetTraderStats } from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
 
@@ -49,6 +49,27 @@ export class TargetModel {
 
     @Prop({ required: true, default: 1.0 })
     weightMultiplier!: number;
+
+    @Prop({ type: String, required: false })
+    sizingModeOverride?: SizingMode;
+
+    @Prop({ required: false })
+    fixedAmountUsdc?: number;
+
+    @Prop({ required: false })
+    maxExposureUsdc?: number;
+
+    @Prop({ required: false })
+    minWhaleTradeUsdc?: number;
+
+    @Prop({ required: false })
+    copySellOrders?: boolean;
+
+    @Prop({ required: false })
+    minPrice?: number;
+
+    @Prop({ required: false })
+    maxPrice?: number;
 
     @Prop({ type: TargetStatsSchema, default: () => ({}) })
     stats!: TargetStatsModel;

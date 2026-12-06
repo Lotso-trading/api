@@ -40,13 +40,23 @@ const TOP_TRADERS: TargetSeed[] = [
 
 export async function seedTopTraders(): Promise<void> {
     const apiUrl = Deno.env.get("API_URL") || "http://localhost:3000/api";
+    const botApiKey = Deno.env.get("BOT_INTERNAL_API_KEY")?.trim();
+    if (!botApiKey) {
+        console.error(
+            "❌ Variable BOT_INTERNAL_API_KEY manquante : impossible d'authentifier le script auprès de l'API."
+        );
+        Deno.exit(1);
+    }
     console.log(`[Seed] Injection des top baleines vers ${apiUrl}/targets...`);
 
     for (const trader of TOP_TRADERS) {
         try {
             const res = await fetch(`${apiUrl}/targets`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: {
+                    "Content-Type": "application/json",
+                    "x-bot-api-key": botApiKey,
+                },
                 body: JSON.stringify(trader),
             });
 

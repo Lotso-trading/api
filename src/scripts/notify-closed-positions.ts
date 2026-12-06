@@ -50,11 +50,17 @@ async function postToDiscord(url: string, payload: unknown): Promise<boolean> {
 
 export async function run(): Promise<void> {
     const webhookUrl =
-        getEnv("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL") ||
-        getEnv("DISCORD_SELL_WEBHOOK_URL") ||
-        "https://discord.com/api/webhooks/1569215560301150221/OFRUZXn5CH8ec2i9GVphi6PMIZQfJs9WagHThPdUXIt-kehRpz0hyYG52OFCrI6tSNx5";
+        getEnv("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL") || getEnv("DISCORD_SELL_WEBHOOK_URL");
+    if (!webhookUrl) {
+        console.error(
+            "❌ Variable manquante : définissez DISCORD_CLOSED_POSITIONS_WEBHOOK_URL ou DISCORD_SELL_WEBHOOK_URL."
+        );
+        Deno.exit(1);
+    }
 
     const apiUrl = getEnv("API_URL", "http://localhost:3000/api");
+    const botApiKey = getEnv("BOT_INTERNAL_API_KEY");
+    const apiHeaders: HeadersInit = botApiKey ? { "x-bot-api-key": botApiKey } : {};
 
     console.log("==================================================");
     console.log("🚀 Envoi des Positions Clôturées sur Discord");
@@ -65,7 +71,10 @@ export async function run(): Promise<void> {
     // 1. Récupération des cibles pour obtenir les alias
     const targetMap = new Map<string, string>();
     try {
-        const targetRes = await fetch(`${apiUrl}/targets`, { signal: AbortSignal.timeout(4000) });
+        const targetRes = await fetch(`${apiUrl}/targets`, {
+            headers: apiHeaders,
+            signal: AbortSignal.timeout(4000),
+        });
         if (targetRes.ok) {
             const targetData = (await targetRes.json()) as {
                 success: boolean;
@@ -82,7 +91,10 @@ export async function run(): Promise<void> {
     }
 
     // 2. Récupération des positions clôturées
-    const posRes = await fetch(`${apiUrl}/positions/closed`, { signal: AbortSignal.timeout(5000) });
+    const posRes = await fetch(`${apiUrl}/positions/closed`, {
+        headers: apiHeaders,
+        signal: AbortSignal.timeout(5000),
+    });
     if (!posRes.ok) {
         console.error(`❌ Échec de récupération des positions clôturées : HTTP ${posRes.status}`);
         Deno.exit(1);
@@ -101,6 +113,7 @@ export async function run(): Promise<void> {
     // 3. Calcul des statistiques globales
     let wonCount = 0;
     let lostCount = 0;
+    let cancelledCount = 0;
     let whaleSellCount = 0;
     let totalInvestedUsdc = 0;
     let totalPayoutUsdc = 0;
@@ -109,6 +122,7 @@ export async function run(): Promise<void> {
     for (const pos of positions) {
         const invested = pos.totalInvestedUsdc || 0;
         const isWin = pos.closeReason === "RESOLVED_WIN";
+        const isCancelled = pos.closeReason === "RESOLVED_CANCELLED";
         const nominalWinPayout = isWin ? Math.round((pos.totalShares || 0) * 100) / 100 : undefined;
         const payout =
             nominalWinPayout !== undefined
@@ -129,7 +143,12 @@ export async function run(): Promise<void> {
         totalPayoutUsdc += payout;
         totalRealizedPnlUsdc += pnl;
 
-        if (pos.closeReason === "RESOLVED_WIN" || (pnl > 0 && !pos.closeReason?.includes("SELL"))) {
+        if (isCancelled) {
+            cancelledCount++;
+        } else if (
+            pos.closeReason === "RESOLVED_WIN" ||
+            (pnl > 0 && !pos.closeReason?.includes("SELL"))
+        ) {
             wonCount++;
         } else if (pos.closeReason === "RESOLVED_LOSS" || (pnl < 0 && payout === 0)) {
             lostCount++;
@@ -138,15 +157,17 @@ export async function run(): Promise<void> {
         }
     }
 
+    const decidedCount = wonCount + lostCount;
     const summary: ClosedPositionsSummary = {
         totalCount: positions.length,
         wonCount,
         lostCount,
+        cancelledCount,
         whaleSellCount,
         totalInvestedUsdc: Math.round(totalInvestedUsdc * 100) / 100,
         totalPayoutUsdc: Math.round(totalPayoutUsdc * 100) / 100,
         totalRealizedPnlUsdc: Math.round(totalRealizedPnlUsdc * 100) / 100,
-        winRatePercent: positions.length > 0 ? (wonCount / positions.length) * 100 : 0,
+        winRatePercent: decidedCount > 0 ? (wonCount / decidedCount) * 100 : 0,
     };
 
     // 4. Envoi du Récapitulatif Global

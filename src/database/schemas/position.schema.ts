@@ -26,14 +26,26 @@ export class PositionModel {
     @Prop({ required: true })
     outcomeLabel!: string;
 
+    @Prop({ required: false, trim: true })
+    groupItemTitle?: string;
+
+    @Prop({ required: false, trim: true })
+    eventTitle?: string;
+
+    @Prop({ required: false, type: [String] })
+    outcomeOptions?: string[];
+
     @Prop({ required: false })
     endDate?: string;
 
     @Prop({ required: true, default: "OPEN", enum: ["OPEN", "CLOSED"], index: true })
     status!: "OPEN" | "CLOSED";
 
-    @Prop({ required: false, enum: ["RESOLVED_WIN", "RESOLVED_LOSS", "WHALE_SELL", "MANUAL"] })
-    closeReason?: "RESOLVED_WIN" | "RESOLVED_LOSS" | "WHALE_SELL" | "MANUAL";
+    @Prop({
+        required: false,
+        enum: ["RESOLVED_WIN", "RESOLVED_LOSS", "RESOLVED_CANCELLED", "WHALE_SELL", "MANUAL"],
+    })
+    closeReason?: "RESOLVED_WIN" | "RESOLVED_LOSS" | "RESOLVED_CANCELLED" | "WHALE_SELL" | "MANUAL";
 
     @Prop({ required: false })
     settledPayoutUsdc?: number;
@@ -76,10 +88,26 @@ export class PositionModel {
 
     @Prop({ required: true, index: true })
     updatedAt!: number;
+
+    @Prop({ required: false, default: false, index: true })
+    isDryRun?: boolean;
 }
 
 export const PositionSchema = SchemaFactory.createForClass(PositionModel);
 
-// Index composé unique pour lookup en O(1) lors des ordres de vente SELL
-PositionSchema.index({ conditionId: 1, assetAddress: 1 }, { unique: true });
+// Index composé unique partiel : garantit une seule position OPEN par (conditionId, assetAddress, isDryRun)
+// tout en autorisant une ré-entrée après une clôture (ex: WHALE_SELL) et l'isolation Live vs Dry-Run.
+PositionSchema.index(
+    { conditionId: 1, assetAddress: 1, isDryRun: 1 },
+    { unique: true, partialFilterExpression: { status: "OPEN" } }
+);
 PositionSchema.index({ targetAddress: 1, updatedAt: -1 });
+PositionSchema.index({ status: 1, isDryRun: 1, closedAt: -1, updatedAt: -1 });
+PositionSchema.index({ isDryRun: 1, status: 1, totalShares: 1, updatedAt: -1 });
+PositionSchema.index({
+    status: 1,
+    closeReason: 1,
+    settleTxHash: 1,
+    isDryRun: 1,
+    updatedAt: -1,
+});

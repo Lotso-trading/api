@@ -1,11 +1,34 @@
-import type { ExecutedTrade, PaginationQuery } from "@lotso-trading/shared";
-import { Injectable } from "@nestjs/common";
+import type { ExecutedTrade, TradesQuery } from "@lotso-trading/shared";
+import { Injectable, Optional } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
+import {
+    buildDryRunFilter,
+    resolveEffectiveDryRun,
+} from "../../common/utils/execution-mode.util.ts";
+import {
+    buildPaginatedResponse,
+    escapeRegex,
+    normalizePagination,
+} from "../../common/utils/pagination.util.ts";
+import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { type TradeDocument, TradeModel } from "../../database/schemas/trade.schema.ts";
+import {
+    type WhaleTradeDocument,
+    WhaleTradeModel,
+} from "../../database/schemas/whale-trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { PositionsService } from "../positions/positions.service.ts";
+
+const ALLOWED_SORT_FIELDS: Record<TradesQuery["sortBy"], string> = {
+    executedAt: "executedAt",
+    costUsdc: "costUsdc",
+    shares: "shares",
+    executedPrice: "executedPrice",
+    slippagePercent: "slippagePercent",
+};
 
 @Injectable()
 export class TradesService {
@@ -15,44 +38,112 @@ export class TradesService {
         @InjectModel(TargetModel.name)
         private readonly targetModel: Model<TargetDocument>,
         private readonly positionsService: PositionsService,
-        private readonly eventsGateway: EventsGateway
+        private readonly eventsGateway: EventsGateway,
+        @Optional()
+        @InjectModel(ConfigModel.name)
+        private readonly configModel?: Model<ConfigDocument>,
+        @Optional()
+        @InjectModel(WhaleTradeModel.name)
+        private readonly whaleTradeModel?: Model<WhaleTradeDocument>,
+        @Optional()
+        private readonly metadataService?: PolymarketMetadataService
     ) {}
 
-    async findAll(query: PaginationQuery): Promise<{
+    async findAll(query: TradesQuery): Promise<{
         items: ExecutedTrade[];
         total: number;
         page: number;
         limit: number;
+        totalPages: number;
     }> {
         const filter: Record<string, unknown> = {};
         if (query.status) filter.status = query.status;
         if (query.targetAddress) filter.targetAddress = query.targetAddress.toLowerCase();
         if (query.side) filter.side = query.side;
 
-        const skip = (query.page - 1) * query.limit;
+        if (query.isDryRun === "DRY_RUN") {
+            filter.isDryRun = true;
+        } else if (query.isDryRun === "LIVE") {
+            filter.isDryRun = false;
+        }
+
+        if (query.search && query.search.trim().length > 0) {
+            const regex = new RegExp(escapeRegex(query.search.trim()), "i");
+            filter.$or = [
+                { marketQuestion: regex },
+                { eventTitle: regex },
+                { groupItemTitle: regex },
+                { marketSlug: regex },
+                { outcomeLabel: regex },
+                { rejectionReason: regex },
+            ];
+        }
+
+        const { page, limit, skip } = normalizePagination(query.page, query.limit, 20, 100);
+        const sortField = ALLOWED_SORT_FIELDS[query.sortBy] ?? "executedAt";
+        const sortDirection = query.sortOrder === "asc" ? 1 : -1;
+        const sortSpec: Record<string, 1 | -1> =
+            sortField === "executedAt"
+                ? { executedAt: sortDirection }
+                : { [sortField]: sortDirection, executedAt: -1 };
+
         const [docs, total] = await Promise.all([
-            this.tradeModel
-                .find(filter)
-                .sort({ executedAt: -1 })
-                .skip(skip)
-                .limit(query.limit)
-                .lean()
-                .exec(),
+            this.tradeModel.find(filter).sort(sortSpec).skip(skip).limit(limit).lean().exec(),
             this.tradeModel.countDocuments(filter).exec(),
         ]);
 
-        return {
-            items: docs.map((doc) => this.mapToExecutedTrade(doc)),
+        if (this.metadataService) {
+            this.metadataService.applyCachedMetadata(docs);
+            this.metadataService.scheduleBackgroundEnrichment(docs, this.tradeModel);
+        }
+
+        return buildPaginatedResponse(
+            docs.map((doc) => this.mapToExecutedTrade(doc)),
             total,
-            page: query.page,
-            limit: query.limit,
+            page,
+            limit
+        );
+    }
+
+    async hasExecutedTrade(
+        detectedTradeId?: string,
+        transactionHash?: string,
+        isDryRun?: boolean
+    ): Promise<{ exists: boolean }> {
+        const orClauses: Record<string, unknown>[] = [];
+        if (detectedTradeId && detectedTradeId.trim().length > 0) {
+            orClauses.push({ detectedTradeId: detectedTradeId.trim() });
+        }
+        if (transactionHash && transactionHash.trim().length > 0) {
+            orClauses.push({ transactionHash: transactionHash.trim() });
+        }
+        if (orClauses.length === 0) {
+            return { exists: false };
+        }
+
+        const effectiveDryRun =
+            typeof isDryRun === "boolean" ? isDryRun : resolveEffectiveDryRun(this.eventsGateway);
+        const filter: Record<string, unknown> = {
+            $or: orClauses,
+            status: { $in: ["FILLED", "EXECUTING", "VALIDATED"] },
+            ...buildDryRunFilter(effectiveDryRun),
         };
+
+        const count =
+            typeof this.tradeModel.countDocuments === "function"
+                ? await this.tradeModel.countDocuments(filter).exec()
+                : (await this.tradeModel.findOne(filter).lean().exec())
+                  ? 1
+                  : 0;
+
+        return { exists: count > 0 };
     }
 
     async recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade> {
-        // Vérification anti-doublon
+        // Vérification anti-doublon isolée par mode d'exécution
         const existing = await this.tradeModel
             .findOne({
+                isDryRun: Boolean(trade.isDryRun),
                 $or: [
                     { tradeId: trade.id },
                     { detectedTradeId: trade.detectedTradeId },
@@ -66,15 +157,53 @@ export class TradesService {
             return this.mapToExecutedTrade(existing);
         }
 
+        const tradeOpts = trade as ExecutedTrade & {
+            groupItemTitle?: string;
+            eventTitle?: string;
+            outcomeOptions?: string[];
+        };
+        let resolvedEventSlug = trade.eventSlug;
+        let resolvedMarketQuestion = trade.marketQuestion;
+        let resolvedOutcomeLabel = trade.outcomeLabel;
+        let resolvedGroupItemTitle = tradeOpts.groupItemTitle;
+        let resolvedEventTitle = tradeOpts.eventTitle;
+        let resolvedOutcomeOptions = tradeOpts.outcomeOptions;
+        let resolvedEndDate = trade.endDate;
+
+        if (
+            this.metadataService &&
+            trade.conditionId &&
+            trade.conditionId !== "0x" &&
+            (!resolvedGroupItemTitle || !resolvedEventTitle || !resolvedOutcomeLabel)
+        ) {
+            const meta = await this.metadataService.resolveMarketMetadata(
+                trade.conditionId,
+                trade.marketSlug,
+                trade.assetAddress
+            );
+            resolvedEventSlug = resolvedEventSlug || meta.eventSlug;
+            resolvedMarketQuestion = resolvedMarketQuestion || meta.marketQuestion;
+            resolvedGroupItemTitle = resolvedGroupItemTitle || meta.groupItemTitle;
+            resolvedEventTitle = resolvedEventTitle || meta.eventTitle;
+            resolvedOutcomeOptions = resolvedOutcomeOptions || meta.outcomeOptions;
+            resolvedOutcomeLabel = meta.outcomeLabel || resolvedOutcomeLabel;
+            resolvedEndDate = resolvedEndDate || meta.endDate;
+        }
+
         const created = new this.tradeModel({
             tradeId: trade.id,
             detectedTradeId: trade.detectedTradeId,
             targetAddress: trade.targetAddress.toLowerCase(),
             conditionId: trade.conditionId,
+            assetAddress: trade.assetAddress?.toLowerCase(),
             marketSlug: trade.marketSlug,
-            eventSlug: trade.eventSlug,
-            marketQuestion: trade.marketQuestion,
-            outcomeLabel: trade.outcomeLabel,
+            eventSlug: resolvedEventSlug,
+            ...(resolvedEventTitle ? { eventTitle: resolvedEventTitle } : {}),
+            ...(resolvedGroupItemTitle ? { groupItemTitle: resolvedGroupItemTitle } : {}),
+            ...(resolvedOutcomeOptions?.length ? { outcomeOptions: resolvedOutcomeOptions } : {}),
+            marketQuestion: resolvedMarketQuestion,
+            outcomeLabel: resolvedOutcomeLabel,
+            ...(resolvedEndDate ? { endDate: resolvedEndDate } : {}),
             side: trade.side,
             targetPrice: trade.targetPrice,
             executedPrice: trade.executedPrice,
@@ -85,6 +214,11 @@ export class TradesService {
             transactionHash: trade.transactionHash,
             status: trade.status,
             rejectionReason: trade.rejectionReason,
+            rejectionCategory: trade.rejectionCategory,
+            whaleShares: trade.whaleShares,
+            whaleSizeUsdc: trade.whaleSizeUsdc,
+            intendedOrderUsdc: trade.intendedOrderUsdc,
+            intendedShares: trade.intendedShares,
             isDryRun: trade.isDryRun,
             executedAt: trade.executedAt,
         });
@@ -97,10 +231,13 @@ export class TradesService {
             if (trade.side === "BUY") {
                 await this.positionsService.recordBuy(trade, {
                     marketSlug: trade.marketSlug,
-                    eventSlug: trade.eventSlug,
-                    marketQuestion: trade.marketQuestion,
-                    outcomeLabel: trade.outcomeLabel,
-                    endDate: trade.endDate,
+                    eventSlug: resolvedEventSlug,
+                    eventTitle: resolvedEventTitle,
+                    groupItemTitle: resolvedGroupItemTitle,
+                    outcomeOptions: resolvedOutcomeOptions,
+                    marketQuestion: resolvedMarketQuestion,
+                    outcomeLabel: resolvedOutcomeLabel,
+                    endDate: resolvedEndDate,
                 });
             } else if (trade.side === "SELL") {
                 await this.positionsService.recordSell(trade);
@@ -122,8 +259,12 @@ export class TradesService {
     }
 
     async resetSimulation(): Promise<{ success: boolean; deletedTradesCount: number }> {
-        const deleteRes = await this.tradeModel.deleteMany({ isDryRun: true }).exec();
-        await this.positionsService.clearPositions();
+        const simulationFilter = buildDryRunFilter(true);
+        const deleteRes = await this.tradeModel.deleteMany(simulationFilter).exec();
+        if (this.whaleTradeModel && typeof this.whaleTradeModel.deleteMany === "function") {
+            await this.whaleTradeModel.deleteMany(simulationFilter).exec();
+        }
+        await this.positionsService.clearPositions(true);
         await this.targetModel
             .updateMany(
                 {},
@@ -140,6 +281,12 @@ export class TradesService {
             )
             .exec();
 
+        if (this.configModel && typeof this.configModel.updateOne === "function") {
+            await this.configModel
+                .updateOne({ key: "singleton" }, { $set: { peakRealizedPnlUsdc: 0 } })
+                .exec();
+        }
+
         this.eventsGateway.broadcast("simulation:reset", { timestamp: Date.now() });
         return {
             success: true,
@@ -154,10 +301,16 @@ export class TradesService {
             detectedTradeId: String(doc.detectedTradeId),
             targetAddress: String(doc.targetAddress),
             conditionId: String(doc.conditionId),
+            assetAddress: doc.assetAddress ? String(doc.assetAddress) : undefined,
             marketSlug: doc.marketSlug ? String(doc.marketSlug) : undefined,
             eventSlug: doc.eventSlug ? String(doc.eventSlug) : undefined,
             marketQuestion: doc.marketQuestion ? String(doc.marketQuestion) : undefined,
             outcomeLabel: doc.outcomeLabel ? String(doc.outcomeLabel) : undefined,
+            ...(doc.groupItemTitle ? { groupItemTitle: String(doc.groupItemTitle) } : {}),
+            ...(doc.eventTitle ? { eventTitle: String(doc.eventTitle) } : {}),
+            ...(Array.isArray(doc.outcomeOptions) && doc.outcomeOptions.length > 0
+                ? { outcomeOptions: doc.outcomeOptions.map(String) }
+                : {}),
             side: doc.side as ExecutedTrade["side"],
             targetPrice: Number(doc.targetPrice),
             executedPrice: Number(doc.executedPrice),
@@ -168,6 +321,15 @@ export class TradesService {
             transactionHash: doc.transactionHash ? String(doc.transactionHash) : undefined,
             status: doc.status as ExecutedTrade["status"],
             rejectionReason: doc.rejectionReason ? String(doc.rejectionReason) : undefined,
+            rejectionCategory: doc.rejectionCategory
+                ? (doc.rejectionCategory as ExecutedTrade["rejectionCategory"])
+                : undefined,
+            whaleShares: doc.whaleShares !== undefined ? Number(doc.whaleShares) : undefined,
+            whaleSizeUsdc: doc.whaleSizeUsdc !== undefined ? Number(doc.whaleSizeUsdc) : undefined,
+            intendedOrderUsdc:
+                doc.intendedOrderUsdc !== undefined ? Number(doc.intendedOrderUsdc) : undefined,
+            intendedShares:
+                doc.intendedShares !== undefined ? Number(doc.intendedShares) : undefined,
             isDryRun: Boolean(doc.isDryRun),
             executedAt: Number(doc.executedAt),
         };

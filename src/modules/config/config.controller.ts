@@ -9,55 +9,73 @@ import {
     type WalletWithdrawInput,
     WalletWithdrawInputSchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Post, Put, UsePipes } from "@nestjs/common";
+import { Body, Controller, Get, Post, Put } from "@nestjs/common";
+import { z } from "zod";
+import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { BotConfigService } from "./config.service.ts";
+
+export const HeartbeatInputSchema = z
+    .object({
+        version: z.string().trim().min(1).max(64).optional(),
+        dryRun: z.boolean().optional(),
+        liveBalanceUsdc: z.number().finite().min(0).max(1_000_000_000).optional(),
+    })
+    .default({});
+export type HeartbeatInput = z.infer<typeof HeartbeatInputSchema>;
 
 @Controller("config")
 export class ConfigController {
     constructor(private readonly configService: BotConfigService) {}
 
+    @AllowedRoles("dashboard", "bot")
     @Get()
     async getConfig(): Promise<RiskConfig> {
         return await this.configService.getConfig();
     }
 
+    @AllowedRoles("dashboard")
     @Put()
-    @UsePipes(new ZodValidationPipe(UpdateRiskConfigInputSchema))
-    async updateConfig(@Body() dto: UpdateRiskConfigInput): Promise<RiskConfig> {
+    async updateConfig(
+        @Body(new ZodValidationPipe(UpdateRiskConfigInputSchema)) dto: UpdateRiskConfigInput
+    ): Promise<RiskConfig> {
         return await this.configService.updateConfig(dto);
     }
 
+    @AllowedRoles("dashboard")
     @Post("wallet/deposit")
-    @UsePipes(new ZodValidationPipe(WalletDepositInputSchema))
     async deposit(
-        @Body() dto: WalletDepositInput
+        @Body(new ZodValidationPipe(WalletDepositInputSchema)) dto: WalletDepositInput
     ): Promise<{ success: boolean; simulatedBalanceUsdc: number; availableCashUsdc: number }> {
         return await this.configService.adjustVirtualWallet("DEPOSIT", dto.amountUsdc);
     }
 
+    @AllowedRoles("dashboard")
     @Post("wallet/withdraw")
-    @UsePipes(new ZodValidationPipe(WalletWithdrawInputSchema))
     async withdraw(
-        @Body() dto: WalletWithdrawInput
+        @Body(new ZodValidationPipe(WalletWithdrawInputSchema)) dto: WalletWithdrawInput
     ): Promise<{ success: boolean; simulatedBalanceUsdc: number; availableCashUsdc: number }> {
         return await this.configService.adjustVirtualWallet("WITHDRAW", dto.amountUsdc);
     }
 
+    @AllowedRoles("dashboard")
     @Post("wallet/adjust")
-    @UsePipes(new ZodValidationPipe(WalletAdjustmentInputSchema))
     async adjust(
-        @Body() dto: WalletAdjustmentInput
+        @Body(new ZodValidationPipe(WalletAdjustmentInputSchema)) dto: WalletAdjustmentInput
     ): Promise<{ success: boolean; simulatedBalanceUsdc: number; availableCashUsdc: number }> {
         return await this.configService.adjustVirtualWallet(dto.action, dto.amountUsdc);
     }
 
+    @AllowedRoles("bot")
     @Post("heartbeat")
-    async heartbeat(): Promise<{ success: boolean }> {
-        await this.configService.recordHeartbeat();
+    async heartbeat(
+        @Body(new ZodValidationPipe(HeartbeatInputSchema)) body: HeartbeatInput
+    ): Promise<{ success: boolean }> {
+        await this.configService.recordHeartbeat(body.version, body.dryRun, body.liveBalanceUsdc);
         return { success: true };
     }
 
+    @AllowedRoles("bot")
     @Post("shutdown")
     async shutdown(): Promise<{ success: boolean }> {
         await this.configService.recordShutdown();
