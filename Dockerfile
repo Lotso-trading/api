@@ -7,11 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
 
 WORKDIR /app
 
-# Copie exclusive des composants requis pour l'API
-COPY packages/shared/ packages/shared/
-COPY services/api/ services/api/
-
-WORKDIR /app/services/api
+COPY deno.json .npmrc ./
+COPY src/ ./src/
 
 # Pré-cache des dépendances Deno via BuildKit secret (aucun token persisté dans les layers),
 # puis attribution des droits à l'utilisateur non-root `deno` pour l'exécution.
