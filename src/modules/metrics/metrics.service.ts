@@ -366,9 +366,7 @@ export class MetricsService {
             }
         } else {
             initialCapitalUsdc = Number(
-                configDoc?.simulatedBalanceUsdc ??
-                    Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
-                    1000.0
+                configDoc?.simulatedBalanceUsdc ?? DEFAULT_RISK_CONFIG.simulatedBalanceUsdc
             );
             const storedPeak =
                 typeof configDoc?.peakRealizedPnlUsdc === "number" &&
@@ -563,11 +561,7 @@ export class MetricsService {
                       ? configDoc.liveInitialCapitalUsdc
                       : Number(configDoc?.liveBalanceUsdc || 0) + openInvested
               )
-            : Number(
-                  configDoc?.simulatedBalanceUsdc ??
-                      Number(Deno.env.get("SIMULATED_BALANCE_USDC")) ??
-                      1000.0
-              );
+            : Number(configDoc?.simulatedBalanceUsdc ?? DEFAULT_RISK_CONFIG.simulatedBalanceUsdc);
 
         const riskConfig: RiskConfig = {
             ...DEFAULT_RISK_CONFIG,

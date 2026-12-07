@@ -2,13 +2,22 @@ import type { EventsGateway } from "../../modules/gateway/events.gateway.ts";
 
 /**
  * Détermine le mode d'exécution actif (`dryRun === true` pour simulation, `false` pour Live réel).
- * Utilise le runtime déclaré par le bot via EventsGateway en priorité, puis l'env serveur `DRY_RUN`.
+ * Priorise la configuration persistée en BDD (`configuredDryRun`), puis le runtime bot si absent, sinon `true` par défaut.
  */
 export function resolveEffectiveDryRun(eventsGateway?: EventsGateway | null): boolean {
+    const configuredDryRun =
+        typeof eventsGateway?.getConfiguredDryRun === "function"
+            ? eventsGateway.getConfiguredDryRun()
+            : null;
+    if (configuredDryRun !== null && configuredDryRun !== undefined) {
+        return configuredDryRun;
+    }
     const gatewayDryRun =
         typeof eventsGateway?.getBotDryRun === "function" ? eventsGateway.getBotDryRun() : null;
-    if (gatewayDryRun !== null) return gatewayDryRun;
-    return Deno.env.get("DRY_RUN") !== "false";
+    if (gatewayDryRun !== null && gatewayDryRun !== undefined) {
+        return gatewayDryRun;
+    }
+    return true;
 }
 
 /**

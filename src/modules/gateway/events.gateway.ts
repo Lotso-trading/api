@@ -138,6 +138,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private listeningPromise: Promise<number> | null = null;
     private botVersion: string | null = null;
     private botDryRun: boolean | null = null;
+    private configuredDryRun: boolean | null = null;
 
     constructor(
         @Optional()
@@ -220,6 +221,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         return this.botDryRun;
     }
 
+    getConfiguredDryRun(): boolean | null {
+        return this.configuredDryRun;
+    }
+
     getBoundPort(): number {
         const addr = this.wss?.address();
         if (addr && typeof addr === "object" && typeof addr.port === "number") {
@@ -252,6 +257,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 listener(this.botDryRun);
             }
         }
+    }
+
+    setConfiguredDryRun(dryRun: boolean | null): void {
+        this.configuredDryRun = dryRun;
     }
 
     getSocketUserMetadata(socket: WebSocket): WsUserMetadata | undefined {

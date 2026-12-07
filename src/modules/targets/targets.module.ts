@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
+import { TARGETS_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import { PositionModel, PositionSchema } from "../../database/schemas/position.schema.ts";
 import { TargetModel, TargetSchema } from "../../database/schemas/target.schema.ts";
 import { TargetsController } from "./targets.controller.ts";
@@ -13,7 +14,7 @@ import { TargetsService } from "./targets.service.ts";
         ]),
     ],
     controllers: [TargetsController],
-    providers: [TargetsService],
-    exports: [TargetsService],
+    providers: [TargetsService, { provide: TARGETS_SERVICE_TOKEN, useExisting: TargetsService }],
+    exports: [TargetsService, TARGETS_SERVICE_TOKEN],
 })
 export class TargetsModule {}

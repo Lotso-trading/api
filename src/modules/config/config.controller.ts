@@ -9,9 +9,10 @@ import {
     type WalletWithdrawInput,
     WalletWithdrawInputSchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Post, Put } from "@nestjs/common";
+import { Body, Controller, ForbiddenException, Get, Post, Put, Req } from "@nestjs/common";
 import { z } from "zod";
 import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { BotConfigService } from "./config.service.ts";
 
@@ -37,8 +38,17 @@ export class ConfigController {
     @AllowedRoles("dashboard")
     @Put()
     async updateConfig(
-        @Body(new ZodValidationPipe(UpdateRiskConfigInputSchema)) dto: UpdateRiskConfigInput
+        @Body(new ZodValidationPipe(UpdateRiskConfigInputSchema)) dto: UpdateRiskConfigInput,
+        @Req() req?: RequestWithAuth
     ): Promise<RiskConfig> {
+        if (dto.dryRun !== undefined) {
+            const current = await this.configService.getConfig();
+            if (dto.dryRun !== current.dryRun && req?.auth?.userRole !== "ADMIN") {
+                throw new ForbiddenException(
+                    "Seul un administrateur peut basculer le mode global LIVE / Simulation."
+                );
+            }
+        }
         return await this.configService.updateConfig(dto);
     }
 
