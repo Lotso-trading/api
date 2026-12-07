@@ -47,12 +47,8 @@ function isHttpsRequest(req?: HttpRequestInfo): boolean {
 }
 
 function resolveClientKey(req?: HttpRequestInfo): string {
-    const forwarded = req?.headers?.["x-forwarded-for"];
-    const firstForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    if (typeof firstForwarded === "string" && firstForwarded.trim()) {
-        return firstForwarded.split(",")[0]?.trim() || "unknown";
-    }
-    return req?.ip || "unknown";
+    const validatedIp = req?.ip?.trim();
+    return validatedIp || "unknown";
 }
 
 function extractRequestMeta(req?: HttpRequestInfo): RequestSessionMetadata {

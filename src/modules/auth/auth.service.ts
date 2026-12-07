@@ -20,6 +20,7 @@ import {
     Optional,
     UnauthorizedException,
 } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
@@ -166,6 +167,7 @@ export class AuthService implements OnModuleInit {
     private keyPairPromise: Promise<LoadedJwtKeyPair> | null = null;
     private encryptionKeyPromise: Promise<Uint8Array> | null = null;
     private setupQueue: Promise<void> = Promise.resolve();
+    private moduleRefResolved = false;
 
     constructor(
         @Optional()
@@ -178,16 +180,46 @@ export class AuthService implements OnModuleInit {
         @InjectModel(UserSessionModel.name)
         private readonly sessionModel?: Model<UserSessionDocument>,
         @Optional()
-        @Inject(LOGS_SERVICE_TOKEN)
-        private readonly logsService?: Pick<LogsService, "record">,
+        @Inject("AUTH_OPTIONAL_LOGS_OVERRIDE")
+        private logsService?: Pick<LogsService, "record">,
         @Optional()
-        @Inject(SYSTEM_CONFIG_SERVICE_TOKEN)
-        private readonly systemConfigService?: Pick<SystemConfigService, "getPublicConfig">
+        @Inject("AUTH_OPTIONAL_SYSCONFIG_OVERRIDE")
+        private systemConfigService?: Pick<SystemConfigService, "getPublicConfig">,
+        @Optional()
+        @Inject(ModuleRef)
+        private readonly moduleRef?: ModuleRef
     ) {
         this.config = configOverride ?? getAuthConfig();
     }
 
+    private resolveModuleDependencies(): void {
+        if (this.moduleRefResolved || !this.moduleRef) return;
+        this.moduleRefResolved = true;
+
+        if (!this.logsService) {
+            try {
+                this.logsService = this.moduleRef.get<Pick<LogsService, "record">>(
+                    LOGS_SERVICE_TOKEN,
+                    { strict: false }
+                );
+            } catch {
+                // LogsModule non monté dans ce contexte
+            }
+        }
+
+        if (!this.systemConfigService) {
+            try {
+                this.systemConfigService = this.moduleRef.get<
+                    Pick<SystemConfigService, "getPublicConfig">
+                >(SYSTEM_CONFIG_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // SystemConfigModule non monté dans ce contexte
+            }
+        }
+    }
+
     async onModuleInit(): Promise<void> {
+        this.resolveModuleDependencies();
         await this.ensureKeyPairLoaded();
     }
 
@@ -228,6 +260,7 @@ export class AuthService implements OnModuleInit {
     }
 
     private async safeRecordLog(input: CreateSystemLogInput): Promise<void> {
+        this.resolveModuleDependencies();
         if (!this.logsService) return;
         try {
             await this.logsService.record(input);
@@ -427,6 +460,7 @@ export class AuthService implements OnModuleInit {
     }
 
     private async isAdminTwoFactorRequired(): Promise<boolean> {
+        this.resolveModuleDependencies();
         if (!this.systemConfigService) return false;
         try {
             const sysCfg = await this.systemConfigService.getPublicConfig();

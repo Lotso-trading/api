@@ -1100,7 +1100,7 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
 
     const app = await NestFactory.create<NestFastifyApplication>(
         TestV2AuthHttpModule,
-        new FastifyAdapter({ trustProxy: true, bodyLimit: 1024 * 1024 }),
+        new FastifyAdapter({ trustProxy: ["10.0.0.0/8"], bodyLimit: 1024 * 1024 }),
         { logger: false }
     );
     app.setGlobalPrefix("api");
@@ -1120,10 +1120,13 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
         const statusJson = (await statusRes.json()) as { data: { setupRequired: boolean } };
         assertEquals(statusJson.data.setupRequired, true);
 
-        // 2. Setup initial admin
+        // 2. Setup initial admin (forged X-Forwarded-For from untrusted 127.0.0.1 must be ignored)
         const setupRes = await fetch(`${baseUrl}/auth/setup`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+                "Content-Type": "application/json",
+                "X-Forwarded-For": "198.51.100.77",
+            },
             body: JSON.stringify({
                 username: "chiefadmin",
                 email: "chief@lotso.io",
@@ -1134,7 +1137,11 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
         assertEquals(setupRes.status === 200 || setupRes.status === 201, true);
         const adminCookie = (setupRes.headers.get("set-cookie") || "").split(";")[0] || "";
         assertMatch(adminCookie, new RegExp(`^${AUTH_COOKIE_NAME}=`));
-        await setupRes.json();
+        const setupJson = (await setupRes.json()) as { data: { sessionId: string } };
+        const adminSessionDoc = sessionsCol.docs.find(
+            (s) => s.sessionId === setupJson.data.sessionId
+        );
+        assertEquals(adminSessionDoc?.ipAddress, "127.0.0.1");
 
         // 3. Second setup blocked with 403
         const setupAgain = await fetch(`${baseUrl}/auth/setup`, {
@@ -1347,6 +1354,56 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
         });
         assertEquals(wsRejected, true);
 
+        // 8b. Verify NestJS DI wired SystemConfigService & LogsService into AuthService
+        const enableReq2faRes = await fetch(`${baseUrl}/system-config`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({ requireTwoFactorForAdmins: true }),
+        });
+        assertEquals(enableReq2faRes.status, 200);
+        await enableReq2faRes.text();
+
+        const adminReloginRes = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: "chiefadmin", password: "Chief$Password2026!" }),
+        });
+        assertEquals(adminReloginRes.status, 200);
+        const adminReloginJson = (await adminReloginRes.json()) as {
+            data: { twoFactorSetupRequired?: boolean; accessToken: string };
+        };
+        assertEquals(adminReloginJson.data.twoFactorSetupRequired, true);
+
+        const admin2faSetupRes = await fetch(`${baseUrl}/account/2fa/setup`, {
+            method: "POST",
+            headers: { Cookie: adminCookie },
+        });
+        assertEquals(admin2faSetupRes.status, 200);
+        const admin2faSetupJson = (await admin2faSetupRes.json()) as { data: { secret: string } };
+        const adminStep = Math.floor(Date.now() / 1000 / 30);
+        const adminTotpCode = await computeTotpCode(admin2faSetupJson.data.secret, adminStep);
+
+        const admin2faConfirmRes = await fetch(`${baseUrl}/account/2fa/confirm`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({ code: adminTotpCode }),
+        });
+        assertEquals(admin2faConfirmRes.status, 200);
+        const admin2faConfirmJson = (await admin2faConfirmRes.json()) as {
+            data: { backupCodes: string[] };
+        };
+
+        const adminDisableBlockedRes = await fetch(`${baseUrl}/account/2fa/disable`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({
+                password: "Chief$Password2026!",
+                code: admin2faConfirmJson.data.backupCodes[0],
+            }),
+        });
+        assertEquals(adminDisableBlockedRes.status, 403);
+        await adminDisableBlockedRes.text();
+
         // 9. Logout clears cookie and revokes admin session, while ADMIN delete user works before logout
         const delUserRes = await fetch(`${baseUrl}/users/${viewerProfile.id}`, {
             method: "DELETE",
@@ -1368,6 +1425,55 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
         });
         assertEquals(adminAfterLogout.status, 401);
         await adminAfterLogout.text();
+
+        // 10. Rotating forged X-Forwarded-For headers from untrusted client does NOT bypass IP rate-limit
+        for (let i = 0; i < 10; i++) {
+            const failRes = await fetch(`${baseUrl}/auth/login`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "X-Forwarded-For": `203.0.113.${i + 1}`,
+                },
+                body: JSON.stringify({
+                    username: `spoof_probe_${i}`,
+                    password: "Wrong$Password2026!",
+                }),
+            });
+            assertEquals(failRes.status, 401);
+            await failRes.text();
+        }
+
+        const rateLimitedRes = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "X-Forwarded-For": "198.51.100.250",
+            },
+            body: JSON.stringify({
+                username: "spoof_probe_final",
+                password: "Wrong$Password2026!",
+            }),
+        });
+        assertEquals(rateLimitedRes.status, 429);
+        await rateLimitedRes.text();
+
+        // Verify AuthService & UsersService recorded audit logs via NestJS DI
+        const recordedCategories = new Set(logsCol.docs.map((d) => String(d.category ?? "")));
+        for (const expectedCategory of [
+            "AUTH_SETUP_ADMIN",
+            "AUTH_LOGIN_SUCCESS",
+            "AUTH_LOGIN_CHALLENGE_2FA",
+            "AUTH_2FA_ENABLED",
+            "AUTH_2FA_BACKUP_USED",
+            "AUTH_PASSWORD_CHANGED",
+            "USER_CREATED",
+            "USER_UPDATED",
+            "USER_DELETED",
+            "AUTH_LOGOUT",
+            "AUTH_LOGIN_FAILED",
+        ]) {
+            assertEquals(recordedCategories.has(expectedCategory), true);
+        }
     } finally {
         await app.close();
         for (const [key, val] of Object.entries(prevEnv)) {
