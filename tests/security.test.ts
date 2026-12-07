@@ -58,14 +58,14 @@ import { UnresolvedMarketsQuerySchema } from "../src/modules/whale-trades/whale-
 const ED25519_KEYS = await generateAsymmetricKeyPairPem("EdDSA");
 const ES256_KEYS = await generateAsymmetricKeyPairPem("ES256");
 
-const TEST_AUTH_CONFIG: ApiAuthConfig = {
+const TEST_AUTH_CONFIG = {
     jwtPrivateKey: ED25519_KEYS.privateKeyPem,
     jwtPublicKey: ED25519_KEYS.publicKeyPem,
     botInternalApiKey: "super-secret-bot-internal-key",
     dashboardPassword: "correct-horse-battery-staple",
     jwtTtlSeconds: 3600,
-    cookieSecure: "auto",
-};
+    cookieSecure: "auto" as const,
+} satisfies ApiAuthConfig;
 
 function createExecutionContext(
     handler: (...args: unknown[]) => unknown,
@@ -110,16 +110,16 @@ Deno.test("EnvConfig - refuse de démarrer si les secrets ou la paire de clés m
         assertThrows(
             () => validateRequiredStartupEnv(),
             Error,
-            "MONGODB_URI, JWT_PRIVATE_KEY, JWT_PUBLIC_KEY, BOT_INTERNAL_API_KEY, DASHBOARD_PASSWORD"
+            "MONGODB_URI, JWT_PRIVATE_KEY, JWT_PUBLIC_KEY, BOT_INTERNAL_API_KEY"
         );
 
         // Paire de clés discordante (clé privée Ed25519 + autre clé publique) -> fail-fast
+        // Sans DASHBOARD_PASSWORD (supprimé des variables obligatoires en V2)
         const otherKeys = await generateAsymmetricKeyPairPem("EdDSA");
         Deno.env.set("MONGODB_URI", "mongodb://u:p@localhost:27017/db");
         Deno.env.set("JWT_PRIVATE_KEY", ED25519_KEYS.privateKeyPem.replace(/\n/g, "\\n"));
         Deno.env.set("JWT_PUBLIC_KEY", otherKeys.publicKeyPem.replace(/\n/g, "\\n"));
         Deno.env.set("BOT_INTERNAL_API_KEY", TEST_AUTH_CONFIG.botInternalApiKey);
-        Deno.env.set("DASHBOARD_PASSWORD", TEST_AUTH_CONFIG.dashboardPassword);
 
         await assertRejects(
             () => validateStartupSecurityConfig(),

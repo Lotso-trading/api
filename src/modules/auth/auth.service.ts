@@ -159,7 +159,10 @@ export class AuthService implements OnModuleInit {
         const now = Date.now();
         this.assertNotRateLimited(clientKey, now);
 
-        const isValid = await constantTimeEquals(password, this.config.dashboardPassword);
+        const configuredPassword = this.config.dashboardPassword;
+        const isValid = configuredPassword
+            ? await constantTimeEquals(password, configuredPassword)
+            : false;
         if (!isValid) {
             this.recordFailedAttempt(clientKey, now);
             throw new UnauthorizedException("Mot de passe invalide");

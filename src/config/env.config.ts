@@ -1,3 +1,4 @@
+import { deriveEncryptionKey } from "../common/utils/crypto-secrets.util.ts";
 import { importJwtKeyPair, normalizePemString } from "../common/utils/jwt.util.ts";
 
 export const AUTH_COOKIE_NAME = "lotso_access_token";
@@ -10,7 +11,8 @@ export interface ApiAuthConfig {
     readonly jwtPublicKey: string;
     readonly jwtKeyId?: string;
     readonly botInternalApiKey: string;
-    readonly dashboardPassword: string;
+    readonly dashboardPassword?: string;
+    readonly configEncryptionKey?: string;
     readonly jwtTtlSeconds: number;
     readonly cookieSecure: CookieSecureMode;
 }
@@ -34,7 +36,8 @@ export function getAuthConfig(): ApiAuthConfig {
     const jwtPublicKey = normalizePemString(getRequiredEnv("JWT_PUBLIC_KEY"));
     const jwtKeyId = Deno.env.get("JWT_KEY_ID")?.trim() || undefined;
     const botInternalApiKey = getRequiredEnv("BOT_INTERNAL_API_KEY");
-    const dashboardPassword = getRequiredEnv("DASHBOARD_PASSWORD");
+    const dashboardPassword = Deno.env.get("DASHBOARD_PASSWORD")?.trim() || undefined;
+    const configEncryptionKey = Deno.env.get("CONFIG_ENCRYPTION_KEY")?.trim() || undefined;
 
     const rawTtl = Deno.env.get("JWT_TTL_SECONDS")?.trim();
     let jwtTtlSeconds = DEFAULT_JWT_TTL_SECONDS;
@@ -58,6 +61,7 @@ export function getAuthConfig(): ApiAuthConfig {
         jwtKeyId,
         botInternalApiKey,
         dashboardPassword,
+        configEncryptionKey,
         jwtTtlSeconds,
         cookieSecure,
     };
@@ -105,7 +109,6 @@ export function validateRequiredStartupEnv(): {
         "JWT_PRIVATE_KEY",
         "JWT_PUBLIC_KEY",
         "BOT_INTERNAL_API_KEY",
-        "DASHBOARD_PASSWORD",
     ] as const) {
         if (!Deno.env.get(key)?.trim()) {
             missing.push(key);
@@ -136,5 +139,12 @@ export async function validateStartupSecurityConfig(): Promise<{
         startup.auth.jwtPublicKey,
         startup.auth.jwtKeyId
     );
+    if (!startup.auth.configEncryptionKey) {
+        console.warn(
+            "[Config] CONFIG_ENCRYPTION_KEY non défini — dérivation HKDF-SHA256 à partir de JWT_PRIVATE_KEY utilisée pour chiffrer les secrets en base de données."
+        );
+    } else {
+        await deriveEncryptionKey(startup.auth.configEncryptionKey, startup.auth.jwtPrivateKey);
+    }
     return startup;
 }

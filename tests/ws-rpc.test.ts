@@ -14,14 +14,14 @@ import type { TargetsService } from "../src/modules/targets/targets.service.ts";
 import type { TradesService } from "../src/modules/trades/trades.service.ts";
 
 const KEYS = await generateAsymmetricKeyPairPem("EdDSA");
-const TEST_CONFIG: ApiAuthConfig = {
+const TEST_CONFIG = {
     jwtPrivateKey: KEYS.privateKeyPem,
     jwtPublicKey: KEYS.publicKeyPem,
     botInternalApiKey: "ws-rpc-bot-key",
     dashboardPassword: "ws-rpc-dashboard-pass",
     jwtTtlSeconds: 3600,
-    cookieSecure: "auto",
-};
+    cookieSecure: "auto" as const,
+} satisfies ApiAuthConfig;
 
 Deno.test("DashboardWsService & EventsGateway - RPC complet, validation Zod, blocage bot et push réactif sans HTTP", async () => {
     const prevPort = Deno.env.get("WS_PORT");
