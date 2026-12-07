@@ -1,18 +1,25 @@
-import type {
-    ClosedPositionsQuery,
-    ClosedPositionsTotals,
-    ClosePositionInput,
-    ExecutedTrade,
-    OpenPosition,
-    SyncRequestResponse,
+import {
+    type ClosedPositionsQuery,
+    type ClosedPositionsTotals,
+    type ClosePositionInput,
+    DEFAULT_TARGET_NOTIFICATION_CONFIG,
+    type ExecutedTrade,
+    type OpenPosition,
+    type SyncRequestResponse,
+    type TargetNotificationConfig,
 } from "@lotso-trading/shared";
-import { Injectable, NotFoundException, type OnModuleInit, Optional } from "@nestjs/common";
+import { Inject, Injectable, NotFoundException, type OnModuleInit, Optional } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import {
     PolymarketMetadataService,
     type ResolvedMarketMetadata,
 } from "../../common/services/polymarket-metadata.service.ts";
+import {
+    TARGETS_SERVICE_TOKEN,
+    WEB_NOTIFICATIONS_SERVICE_TOKEN,
+} from "../../common/tokens/service.tokens.ts";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import {
     buildDryRunFilter,
@@ -32,10 +39,16 @@ import { type PositionDocument, PositionModel } from "../../database/schemas/pos
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { DiscordNotifierService } from "../notifications/discord-notifier.service.ts";
+import type { TargetsService } from "../targets/targets.service.ts";
+import type {
+    TargetNotificationContext,
+    WebNotificationsService,
+} from "../web-notifications/web-notifications.service.ts";
 
 @Injectable()
 export class PositionsService implements OnModuleInit {
     private readonly metadataService: PolymarketMetadataService;
+    private moduleRefResolved = false;
 
     constructor(
         @InjectModel(PositionModel.name)
@@ -44,9 +57,51 @@ export class PositionsService implements OnModuleInit {
         private readonly targetModel: Model<TargetDocument>,
         private readonly eventsGateway: EventsGateway,
         private readonly discordNotifier: DiscordNotifierService,
-        @Optional() metadataService?: PolymarketMetadataService
+        @Optional() metadataService?: PolymarketMetadataService,
+        @Optional()
+        @Inject(WEB_NOTIFICATIONS_SERVICE_TOKEN)
+        private webNotificationsService?: Pick<
+            WebNotificationsService,
+            "notifyPositionClosed" | "notifyPositionRedeemed" | "evaluateDailySummaryAndThresholds"
+        >,
+        @Optional()
+        @Inject(TARGETS_SERVICE_TOKEN)
+        private targetsService?: Pick<TargetsService, "findAllForBot" | "findByAddressForBot">,
+        @Optional()
+        @Inject(ModuleRef)
+        private readonly moduleRef?: ModuleRef
     ) {
         this.metadataService = metadataService ?? new PolymarketMetadataService();
+    }
+
+    private resolveOptionalDependencies(): void {
+        if (this.moduleRefResolved || !this.moduleRef) return;
+        this.moduleRefResolved = true;
+
+        if (!this.webNotificationsService) {
+            try {
+                this.webNotificationsService = this.moduleRef.get<
+                    Pick<
+                        WebNotificationsService,
+                        | "notifyPositionClosed"
+                        | "notifyPositionRedeemed"
+                        | "evaluateDailySummaryAndThresholds"
+                    >
+                >(WEB_NOTIFICATIONS_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // WebNotificationsModule non monté dans ce contexte
+            }
+        }
+
+        if (!this.targetsService) {
+            try {
+                this.targetsService = this.moduleRef.get<
+                    Pick<TargetsService, "findAllForBot" | "findByAddressForBot">
+                >(TARGETS_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // TargetsModule non monté dans ce contexte
+            }
+        }
     }
 
     private getDryRunFilter(): Record<string, unknown> {
@@ -54,6 +109,7 @@ export class PositionsService implements OnModuleInit {
     }
 
     onModuleInit(): void {
+        this.resolveOptionalDependencies();
         // Assainissement et rétro-résolution des métadonnées (dates, eventSlug) au démarrage uniquement.
         // La vérification des marchés clôturés/résolus est exclusivement de la responsabilité du service Bot.
         this.metadataService
@@ -97,16 +153,138 @@ export class PositionsService implements OnModuleInit {
         );
     }
 
-    private async getTargetAlias(address?: string): Promise<string | undefined> {
-        if (!address) return undefined;
+    private async resolveTargetNotificationContext(address?: string): Promise<{
+        alias?: string;
+        notifications?: TargetNotificationConfig;
+        target?: TargetNotificationContext;
+    }> {
+        if (!address) return {};
+        const normalizedAddr = address.toLowerCase();
+        this.resolveOptionalDependencies();
+
+        if (this.targetsService) {
+            try {
+                const target =
+                    typeof this.targetsService.findByAddressForBot === "function"
+                        ? await this.targetsService.findByAddressForBot(normalizedAddr)
+                        : typeof this.targetsService.findAllForBot === "function"
+                          ? (await this.targetsService.findAllForBot()).find(
+                                (t) => t.address.toLowerCase() === normalizedAddr
+                            )
+                          : undefined;
+                if (target) {
+                    return {
+                        alias: target.alias,
+                        notifications: target.notifications,
+                        target,
+                    };
+                }
+            } catch {
+                // Fallback sur targetModel si TargetsService indisponible ou en erreur
+            }
+        }
+
+        if (!this.targetModel || typeof this.targetModel.findOne !== "function") {
+            return {};
+        }
+
         try {
-            const target = await this.targetModel
-                .findOne({ address: address.toLowerCase() })
+            const doc = (await this.targetModel
+                .findOne({ address: normalizedAddr })
                 .lean()
-                .exec();
-            return target?.alias;
-        } catch (_err: unknown) {
-            return undefined;
+                .exec()) as Record<string, unknown> | null;
+            if (!doc) return {};
+
+            const alias = typeof doc.alias === "string" ? doc.alias : undefined;
+            const rawNotif =
+                doc.notifications && typeof doc.notifications === "object"
+                    ? (doc.notifications as Record<string, unknown>)
+                    : undefined;
+            const notifications: TargetNotificationConfig | undefined = rawNotif
+                ? {
+                      webEnabled:
+                          typeof rawNotif.webEnabled === "boolean"
+                              ? rawNotif.webEnabled
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.webEnabled,
+                      discordEnabled:
+                          typeof rawNotif.discordEnabled === "boolean"
+                              ? rawNotif.discordEnabled
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.discordEnabled,
+                      notifyOnBuy:
+                          typeof rawNotif.notifyOnBuy === "boolean"
+                              ? rawNotif.notifyOnBuy
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnBuy,
+                      notifyOnSell:
+                          typeof rawNotif.notifyOnSell === "boolean"
+                              ? rawNotif.notifyOnSell
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnSell,
+                      notifyOnReject:
+                          typeof rawNotif.notifyOnReject === "boolean"
+                              ? rawNotif.notifyOnReject
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnReject,
+                      notifyOnClose:
+                          typeof rawNotif.notifyOnClose === "boolean"
+                              ? rawNotif.notifyOnClose
+                              : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnClose,
+                  }
+                : undefined;
+
+            return {
+                alias,
+                notifications,
+                target: { alias, ...(notifications ? { notifications } : {}) },
+            };
+        } catch {
+            return {};
+        }
+    }
+
+    private triggerClosedNotifications(
+        mapped: OpenPosition,
+        targetContext: {
+            alias?: string;
+            notifications?: TargetNotificationConfig;
+            target?: TargetNotificationContext;
+        }
+    ): void {
+        try {
+            void Promise.resolve(
+                this.discordNotifier.sendClosedPositionAlert(
+                    mapped,
+                    targetContext.alias,
+                    targetContext.notifications
+                )
+            ).catch((err: unknown) =>
+                console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err)
+            );
+        } catch (err: unknown) {
+            console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err);
+        }
+
+        this.resolveOptionalDependencies();
+        const webNotif = this.webNotificationsService;
+        if (!webNotif) return;
+
+        try {
+            const closeNotifPromise =
+                typeof webNotif.notifyPositionClosed === "function"
+                    ? Promise.resolve(webNotif.notifyPositionClosed(mapped, targetContext.target))
+                    : Promise.resolve(null);
+            void closeNotifPromise
+                .then(() => {
+                    if (typeof webNotif.evaluateDailySummaryAndThresholds === "function") {
+                        return webNotif.evaluateDailySummaryAndThresholds();
+                    }
+                    return [];
+                })
+                .catch((err: unknown) =>
+                    console.warn(
+                        "[PositionsService] Notification web clôture asynchrone ignorée:",
+                        err
+                    )
+                );
+        } catch (err: unknown) {
+            console.warn("[PositionsService] Notification web clôture asynchrone ignorée:", err);
         }
     }
 
@@ -265,12 +443,8 @@ export class PositionsService implements OnModuleInit {
             targetOutcome
         );
 
-        const alias = await this.getTargetAlias(updatedDoc.targetAddress);
-        void this.discordNotifier
-            .sendClosedPositionAlert(mapped, alias)
-            .catch((err: unknown) =>
-                console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err)
-            );
+        const targetContext = await this.resolveTargetNotificationContext(updatedDoc.targetAddress);
+        this.triggerClosedNotifications(mapped, targetContext);
 
         return mapped;
     }
@@ -420,6 +594,24 @@ export class PositionsService implements OnModuleInit {
             settledPayoutUsdc: mapped.settledPayoutUsdc,
             position: mapped,
         });
+
+        this.resolveOptionalDependencies();
+        const webNotif = this.webNotificationsService;
+        if (webNotif && typeof webNotif.notifyPositionRedeemed === "function") {
+            const targetContext = await this.resolveTargetNotificationContext(mapped.targetAddress);
+            try {
+                void Promise.resolve(
+                    webNotif.notifyPositionRedeemed(mapped, txHash, targetContext.target)
+                ).catch((err: unknown) =>
+                    console.warn(
+                        "[PositionsService] Notification web redeem asynchrone ignorée:",
+                        err
+                    )
+                );
+            } catch (err: unknown) {
+                console.warn("[PositionsService] Notification web redeem asynchrone ignorée:", err);
+            }
+        }
 
         return mapped;
     }
@@ -785,12 +977,10 @@ export class PositionsService implements OnModuleInit {
                 (updated.realizedPnlUsdc ?? 0) > 0 ? "WIN" : "LOSS"
             );
 
-            const alias = await this.getTargetAlias(updated.targetAddress);
-            void this.discordNotifier
-                .sendClosedPositionAlert(mapped, alias)
-                .catch((err: unknown) =>
-                    console.warn("[PositionsService] Alerte Discord asynchrone ignorée:", err)
-                );
+            const targetContext = await this.resolveTargetNotificationContext(
+                updated.targetAddress
+            );
+            this.triggerClosedNotifications(mapped, targetContext);
             return null;
         }
 

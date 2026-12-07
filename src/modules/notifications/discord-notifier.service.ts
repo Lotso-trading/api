@@ -3,22 +3,82 @@ import {
     buildClosedPositionsSummaryEmbed,
     type ClosedPositionsSummary,
     type OpenPosition,
+    type TargetNotificationConfig,
 } from "@lotso-trading/shared";
-import { Injectable } from "@nestjs/common";
+import { Inject, Injectable, type OnModuleInit, Optional } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
+import { SYSTEM_CONFIG_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
+import type { SystemConfigService } from "../system-config/system-config.service.ts";
+
+export const DISCORD_NOTIFIER_WEBHOOK_OVERRIDE = "DISCORD_NOTIFIER_WEBHOOK_OVERRIDE";
 
 @Injectable()
-export class DiscordNotifierService {
-    private readonly webhookUrl?: string;
+export class DiscordNotifierService implements OnModuleInit {
+    private moduleRefResolved = false;
     private readonly notifiedPositions = new Map<string, number>();
     private readonly dedupTtlMs = 10 * 60 * 1000; // 10 minutes
     private readonly maxDedupEntries = 2000;
 
-    constructor() {
-        this.webhookUrl =
-            Deno.env.get("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL") ||
-            Deno.env.get("DISCORD_SELL_WEBHOOK_URL") ||
-            Deno.env.get("DISCORD_WEBHOOK_URL") ||
-            undefined;
+    constructor(
+        @Optional()
+        @Inject(DISCORD_NOTIFIER_WEBHOOK_OVERRIDE)
+        private readonly webhookUrlOverride?: string,
+        @Optional()
+        @Inject(SYSTEM_CONFIG_SERVICE_TOKEN)
+        private systemConfigService?: Pick<SystemConfigService, "getBotRuntimeConfig">,
+        @Optional()
+        @Inject(ModuleRef)
+        private readonly moduleRef?: ModuleRef
+    ) {}
+
+    private resolveSystemConfigService(): void {
+        if (this.moduleRefResolved || !this.moduleRef) return;
+        this.moduleRefResolved = true;
+
+        if (!this.systemConfigService) {
+            try {
+                this.systemConfigService = this.moduleRef.get<
+                    Pick<SystemConfigService, "getBotRuntimeConfig">
+                >(SYSTEM_CONFIG_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // SystemConfigModule non monté dans ce contexte
+            }
+        }
+    }
+
+    onModuleInit(): void {
+        this.resolveSystemConfigService();
+    }
+
+    private async resolveGlobalWebhookUrl(): Promise<string | undefined> {
+        const override = this.webhookUrlOverride?.trim();
+        if (override) {
+            return override;
+        }
+
+        this.resolveSystemConfigService();
+        if (
+            !this.systemConfigService ||
+            typeof this.systemConfigService.getBotRuntimeConfig !== "function"
+        ) {
+            return undefined;
+        }
+
+        try {
+            const cfg = await this.systemConfigService.getBotRuntimeConfig();
+            return (
+                cfg.discordClosedPositionsWebhookUrl?.trim() ||
+                cfg.discordSellWebhookUrl?.trim() ||
+                cfg.discordWebhookUrl?.trim() ||
+                undefined
+            );
+        } catch (err: unknown) {
+            console.warn(
+                "[DiscordNotifier] Lecture des webhooks depuis SystemConfigService échouée:",
+                err instanceof Error ? err.message : String(err)
+            );
+            return undefined;
+        }
     }
 
     private cleanExpiredDedupEntries(now: number): void {
@@ -29,8 +89,41 @@ export class DiscordNotifierService {
         }
     }
 
-    async sendClosedPositionAlert(position: OpenPosition, targetAlias?: string): Promise<void> {
-        if (!this.webhookUrl) return;
+    private async postWebhook(webhookUrl: string, payload: unknown): Promise<void> {
+        try {
+            const res = await fetch(webhookUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(8000),
+            });
+
+            if (!res.ok) {
+                console.warn(`[DiscordNotifier] Erreur réponse webhook: HTTP ${res.status}`);
+            }
+        } catch (err: unknown) {
+            console.warn(
+                "[DiscordNotifier] Échec d'envoi du webhook Discord:",
+                err instanceof Error ? err.message : String(err)
+            );
+        }
+    }
+
+    async sendClosedPositionAlert(
+        position: OpenPosition,
+        targetAlias?: string,
+        targetNotifications?: Partial<TargetNotificationConfig>
+    ): Promise<void> {
+        if (
+            targetNotifications?.discordEnabled === false ||
+            targetNotifications?.notifyOnClose === false
+        ) {
+            return;
+        }
+
+        const customWebhook = targetNotifications?.discordWebhookUrl?.trim() || undefined;
+        const webhookUrl = customWebhook ?? (await this.resolveGlobalWebhookUrl());
+        if (!webhookUrl) return;
 
         const dedupKey = position.id || position.conditionId;
         const now = Date.now();
@@ -53,40 +146,15 @@ export class DiscordNotifierService {
             this.notifiedPositions.set(dedupKey, now);
         }
 
-        try {
-            const payload = buildClosedPositionEmbed(position, targetAlias);
-            const res = await fetch(this.webhookUrl, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(8000),
-            });
-
-            if (!res.ok) {
-                console.warn(`[DiscordNotifier] Erreur réponse webhook: HTTP ${res.status}`);
-            }
-        } catch (err: unknown) {
-            console.warn("[DiscordNotifier] Échec d'envoi du webhook Discord:", err);
-        }
+        const payload = buildClosedPositionEmbed(position, targetAlias);
+        await this.postWebhook(webhookUrl, payload);
     }
 
     async sendSummaryAlert(summary: ClosedPositionsSummary): Promise<void> {
-        if (!this.webhookUrl) return;
+        const webhookUrl = await this.resolveGlobalWebhookUrl();
+        if (!webhookUrl) return;
 
-        try {
-            const payload = buildClosedPositionsSummaryEmbed(summary);
-            const res = await fetch(this.webhookUrl, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-                signal: AbortSignal.timeout(8000),
-            });
-
-            if (!res.ok) {
-                console.warn(`[DiscordNotifier] Erreur réponse webhook: HTTP ${res.status}`);
-            }
-        } catch (err: unknown) {
-            console.warn("[DiscordNotifier] Échec d'envoi du webhook Discord:", err);
-        }
+        const payload = buildClosedPositionsSummaryEmbed(summary);
+        await this.postWebhook(webhookUrl, payload);
     }
 }

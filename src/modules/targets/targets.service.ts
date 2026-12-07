@@ -203,8 +203,36 @@ export class TargetsService {
             this.getTargetsStatsAggregated(),
         ]);
 
+        return await this.decryptTargetsWithStats(
+            docs as unknown as Array<Record<string, unknown>>,
+            statsMap
+        );
+    }
+
+    /**
+     * Retourne une baleine cible par adresse avec son webhook Discord dédié déchiffré pour le runtime notifications/bot.
+     */
+    async findByAddressForBot(address: string): Promise<TargetTrader | null> {
+        const doc = await this.targetModel
+            .findOne({ address: address.toLowerCase() })
+            .lean()
+            .exec();
+        if (!doc) return null;
+
+        const statsMap = await this.getTargetsStatsAggregated();
+        const [mapped] = await this.decryptTargetsWithStats(
+            [doc as unknown as Record<string, unknown>],
+            statsMap
+        );
+        return mapped ?? null;
+    }
+
+    private async decryptTargetsWithStats(
+        docs: Array<Record<string, unknown>>,
+        statsMap: Map<string, AggregatedTargetStats>
+    ): Promise<TargetTrader[]> {
         const hasAnyEncryptedWebhook = docs.some((doc) =>
-            Boolean(this.extractEncryptedWebhook(doc as unknown as Record<string, unknown>))
+            Boolean(this.extractEncryptedWebhook(doc))
         );
 
         let keyBytes: Uint8Array | null = null;
@@ -228,8 +256,7 @@ export class TargetsService {
         }
 
         const results: TargetTrader[] = [];
-        for (const doc of docs) {
-            const rawDoc = doc as unknown as Record<string, unknown>;
+        for (const rawDoc of docs) {
             const cipher = this.extractEncryptedWebhook(rawDoc);
             let decryptedWebhookUrl: string | undefined;
 

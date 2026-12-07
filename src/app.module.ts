@@ -15,6 +15,7 @@ import { SystemConfigModule } from "./modules/system-config/system-config.module
 import { TargetsModule } from "./modules/targets/targets.module.ts";
 import { TradesModule } from "./modules/trades/trades.module.ts";
 import { UsersModule } from "./modules/users/users.module.ts";
+import { WebNotificationsModule } from "./modules/web-notifications/web-notifications.module.ts";
 import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts";
 
 @Module({
@@ -34,6 +35,7 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
         ConfigModule,
         MetricsModule,
         DashboardWsModule,
+        WebNotificationsModule,
     ],
     providers: [
         {
