@@ -1,3 +1,4 @@
+import type { UserRole } from "@lotso-trading/shared";
 import {
     type CanActivate,
     type ExecutionContext,
@@ -14,7 +15,11 @@ import { extractBearerToken, extractCookieValue } from "../utils/jwt.util.ts";
 
 export interface AuthenticatedPrincipal {
     role: AuthRole;
+    userRole?: UserRole;
     sub?: string;
+    username?: string;
+    sid?: string;
+    jti?: string;
 }
 
 export interface RequestWithAuth {
@@ -76,7 +81,18 @@ export class AuthGuard implements CanActivate {
             if (!payload) {
                 throw new UnauthorizedException("Session expirée ou jeton JWT invalide");
             }
-            principal = { role: "dashboard", sub: payload.sub };
+            const active = await this.authService.isSessionActive(payload.sid);
+            if (!active) {
+                throw new UnauthorizedException("Session révoquée ou expirée");
+            }
+            principal = {
+                role: "dashboard",
+                userRole: payload.userRole,
+                sub: payload.sub,
+                username: payload.username,
+                sid: payload.sid,
+                jti: payload.jti,
+            };
         }
 
         request.auth = principal;
@@ -85,8 +101,13 @@ export class AuthGuard implements CanActivate {
             ALLOWED_ROLES_KEY,
             [handler, targetClass]
         );
-        if (allowedRoles && allowedRoles.length > 0 && !allowedRoles.includes(principal.role)) {
-            throw new ForbiddenException("Privilèges insuffisants pour cette ressource");
+        if (allowedRoles && allowedRoles.length > 0) {
+            const matchesRole =
+                allowedRoles.includes(principal.role) ||
+                (principal.userRole !== undefined && allowedRoles.includes(principal.userRole));
+            if (!matchesRole) {
+                throw new ForbiddenException("Privilèges insuffisants pour cette ressource");
+            }
         }
 
         return true;

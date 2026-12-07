@@ -30,6 +30,7 @@ interface HttpRequestLike {
     headers?: Record<string, string | string[] | undefined>;
     auth?: {
         role?: string;
+        userRole?: string;
         sub?: string;
         username?: string;
     };
@@ -196,7 +197,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
             readSingleHeader(rawRequest?.headers, "x-request-id")?.trim() || undefined;
         const actorUserId = rawRequest?.auth?.sub?.trim() || undefined;
         const actorUsername = rawRequest?.auth?.username?.trim() || undefined;
-        const actorRole = rawRequest?.auth?.role?.trim() || undefined;
+        const actorRole =
+            rawRequest?.auth?.userRole?.trim() || rawRequest?.auth?.role?.trim() || undefined;
 
         const internalMessage =
             exception instanceof Error

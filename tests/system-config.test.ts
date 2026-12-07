@@ -221,7 +221,7 @@ Deno.test("EnvConfig - démarre sans DASHBOARD_PASSWORD, DRY_RUN, POLYMARKET_PRI
             const startupEnv = validateRequiredStartupEnv();
             assertEquals(startupEnv.mongoUri, "mongodb://u:p@localhost:27017/lotso_v2");
             assertEquals(startupEnv.auth.botInternalApiKey, "bot-secret-key-v2");
-            assertEquals(startupEnv.auth.dashboardPassword, undefined);
+            assertEquals("dashboardPassword" in startupEnv.auth, false);
             assertEquals(startupEnv.auth.configEncryptionKey, undefined);
 
             const secStartup = await validateStartupSecurityConfig();

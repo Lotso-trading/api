@@ -28,7 +28,8 @@ export const PruneLogsQuerySchema = z
 export type PruneLogsQuery = z.infer<typeof PruneLogsQuerySchema>;
 
 function resolveExcludedSources(req?: RequestWithAuth): SystemLogSource[] | undefined {
-    return req?.auth?.role === "OPERATOR" ? ["AUTH"] : undefined;
+    const effectiveRole = req?.auth?.userRole ?? req?.auth?.role;
+    return effectiveRole === "OPERATOR" ? ["AUTH"] : undefined;
 }
 
 @Controller("logs")

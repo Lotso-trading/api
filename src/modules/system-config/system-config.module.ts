@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
 import { MongooseModule } from "@nestjs/mongoose";
+import { SYSTEM_CONFIG_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import { ConfigModel, ConfigSchema } from "../../database/schemas/config.schema.ts";
 import {
     SystemConfigModel,
@@ -16,7 +17,10 @@ import { SystemConfigService } from "./system-config.service.ts";
         ]),
     ],
     controllers: [SystemConfigController],
-    providers: [SystemConfigService],
-    exports: [SystemConfigService],
+    providers: [
+        SystemConfigService,
+        { provide: SYSTEM_CONFIG_SERVICE_TOKEN, useExisting: SystemConfigService },
+    ],
+    exports: [SystemConfigService, SYSTEM_CONFIG_SERVICE_TOKEN],
 })
 export class SystemConfigModule {}

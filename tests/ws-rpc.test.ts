@@ -1,8 +1,11 @@
 import "reflect-metadata";
 import { assertEquals } from "jsr:@std/assert";
+import type { Model } from "mongoose";
 import { WebSocket as WsClient } from "ws";
 import { generateAsymmetricKeyPairPem } from "../src/common/utils/jwt.util.ts";
 import { type ApiAuthConfig, AUTH_COOKIE_NAME } from "../src/config/env.config.ts";
+import type { UserDocument } from "../src/database/schemas/user.schema.ts";
+import type { UserSessionDocument } from "../src/database/schemas/user-session.schema.ts";
 import { AuthService } from "../src/modules/auth/auth.service.ts";
 import type { BotConfigService } from "../src/modules/config/config.service.ts";
 import { DashboardWsService } from "../src/modules/gateway/dashboard-ws.service.ts";
@@ -18,10 +21,81 @@ const TEST_CONFIG = {
     jwtPrivateKey: KEYS.privateKeyPem,
     jwtPublicKey: KEYS.publicKeyPem,
     botInternalApiKey: "ws-rpc-bot-key",
-    dashboardPassword: "ws-rpc-dashboard-pass",
     jwtTtlSeconds: 3600,
     cookieSecure: "auto" as const,
 } satisfies ApiAuthConfig;
+
+function createWsAuthModels(): {
+    userModel: Model<UserDocument>;
+    sessionModel: Model<UserSessionDocument>;
+} {
+    const users: Array<Record<string, unknown>> = [];
+    const sessions: Array<Record<string, unknown>> = [];
+    const matchById = (arr: Array<Record<string, unknown>>, id: string) =>
+        arr.find((d) => String(d._id) === String(id)) ?? null;
+
+    const userModel = {
+        countDocuments: () => ({ exec: () => Promise.resolve(users.length) }),
+        findById: (id: string) => ({
+            lean: () => ({ exec: () => Promise.resolve(matchById(users, id)) }),
+        }),
+        findOne: (filter: Record<string, unknown>) => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve(
+                        users.find((u) => {
+                            const ors = filter.$or as Array<Record<string, unknown>> | undefined;
+                            if (ors) {
+                                return ors.some(
+                                    (c) =>
+                                        (c.username !== undefined && u.username === c.username) ||
+                                        (c.email !== undefined && u.email === c.email)
+                                );
+                            }
+                            return u.username === filter.username;
+                        }) ?? null
+                    ),
+            }),
+        }),
+        create: (doc: Record<string, unknown>) => {
+            const saved = {
+                _id: `u_${users.length + 1}`,
+                ...doc,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+            users.push(saved);
+            return Promise.resolve({ ...saved, toObject: () => saved });
+        },
+        updateOne: (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const target = users.find((u) => String(u._id) === String(filter._id));
+            if (target && update.$set) Object.assign(target, update.$set);
+            return { exec: () => Promise.resolve({ modifiedCount: target ? 1 : 0 }) };
+        },
+    } as unknown as Model<UserDocument>;
+
+    const sessionModel = {
+        findOne: (filter: Record<string, unknown>) => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve(sessions.find((s) => s.sessionId === filter.sessionId) ?? null),
+            }),
+        }),
+        create: (doc: Record<string, unknown>) => {
+            const saved = {
+                _id: `s_${sessions.length + 1}`,
+                ...doc,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+            sessions.push(saved);
+            return Promise.resolve({ ...saved, toObject: () => saved });
+        },
+        updateOne: () => ({ exec: () => Promise.resolve({ modifiedCount: 1 }) }),
+    } as unknown as Model<UserSessionDocument>;
+
+    return { userModel, sessionModel };
+}
 
 Deno.test("DashboardWsService & EventsGateway - RPC complet, validation Zod, blocage bot et push réactif sans HTTP", async () => {
     const prevPort = Deno.env.get("WS_PORT");
@@ -31,7 +105,8 @@ Deno.test("DashboardWsService & EventsGateway - RPC complet, validation Zod, blo
     Deno.env.set("WS_HOST", "127.0.0.1");
     Deno.env.set("CORS_ORIGIN", "http://localhost:5173");
 
-    const authService = new AuthService(TEST_CONFIG);
+    const { userModel, sessionModel } = createWsAuthModels();
+    const authService = new AuthService(TEST_CONFIG, userModel, sessionModel);
     await authService.onModuleInit();
     const gateway = new EventsGateway(authService);
     gateway.onModuleInit();
@@ -193,7 +268,10 @@ Deno.test("DashboardWsService & EventsGateway - RPC complet, validation Zod, blo
     wsBridge.onModuleInit();
 
     const boundPort = await gateway.whenReady();
-    const { accessToken } = await authService.login(TEST_CONFIG.dashboardPassword, "ws-rpc-test");
+    const { accessToken } = await authService.setupInitialAdmin(
+        { username: "wsrpcadmin", password: "WsRpc$Password2026!" },
+        { ipAddress: "ws-rpc-test" }
+    );
 
     try {
         const receivedMessages: Array<{

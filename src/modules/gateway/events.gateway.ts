@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import type { UserRole } from "@lotso-trading/shared";
 import {
     HttpException,
     Inject,
@@ -26,6 +27,13 @@ const BOT_RELEVANT_EVENTS = new Set([
 ]);
 
 export type WsRpcHandler = (data: unknown, socket: WebSocket) => Promise<unknown> | unknown;
+
+export interface WsUserMetadata {
+    readonly userId: string;
+    readonly username: string;
+    readonly userRole: UserRole;
+    readonly sid: string;
+}
 
 function formatWsRpcError(err: unknown): { code: string; message: string } {
     if (err instanceof ZodError) {
@@ -122,7 +130,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private readonly rpcHandlers = new Map<string, WsRpcHandler>();
     private readonly dashboardSubscriptions = new WeakMap<WebSocket, Record<string, unknown>>();
     private readonly verifiedRequestRoles = new WeakMap<IncomingMessage, AuthRole>();
+    private readonly verifiedRequestUserMeta = new WeakMap<IncomingMessage, WsUserMetadata>();
     private readonly socketRoles = new WeakMap<WebSocket, AuthRole>();
+    private readonly socketUserMeta = new WeakMap<WebSocket, WsUserMetadata>();
     private readonly aliveSockets = new WeakMap<WebSocket, boolean>();
     private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     private listeningPromise: Promise<number> | null = null;
@@ -244,13 +254,18 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         }
     }
 
+    getSocketUserMetadata(socket: WebSocket): WsUserMetadata | undefined {
+        return this.socketUserMeta.get(socket);
+    }
+
     private async authenticateUpgradeRequest(
         req: IncomingMessage,
         originHeader: string | undefined,
         isTlsSocket: boolean,
         allowedOrigins: Set<string>
     ): Promise<
-        { allowed: true; role: AuthRole } | { allowed: false; code: number; reason: string }
+        | { allowed: true; role: AuthRole; userMeta?: WsUserMetadata }
+        | { allowed: false; code: number; reason: string }
     > {
         if (!this.authService) {
             return { allowed: false, code: 503, reason: "AuthService unavailable" };
@@ -296,8 +311,21 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         if (!payload) {
             return { allowed: false, code: 401, reason: "Unauthorized" };
         }
+        const sessionActive = await this.authService.isSessionActive(payload.sid);
+        if (!sessionActive) {
+            return { allowed: false, code: 401, reason: "Unauthorized" };
+        }
 
-        return { allowed: true, role: "dashboard" };
+        return {
+            allowed: true,
+            role: "dashboard",
+            userMeta: {
+                userId: payload.sub,
+                username: payload.username,
+                userRole: payload.userRole,
+                sid: payload.sid,
+            },
+        };
     }
 
     onModuleInit(): void {
@@ -323,6 +351,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                 return;
                             }
                             this.verifiedRequestRoles.set(info.req, result.role);
+                            if (result.userMeta) {
+                                this.verifiedRequestUserMeta.set(info.req, result.userMeta);
+                            }
                             callback(true);
                         })
                         .catch(() => {
@@ -368,6 +399,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 }
 
                 this.socketRoles.set(socket, authenticatedRole);
+                const userMeta = this.verifiedRequestUserMeta.get(req);
+                if (userMeta) {
+                    this.socketUserMeta.set(socket, userMeta);
+                }
                 this.aliveSockets.set(socket, true);
                 socket.on("pong", () => {
                     this.aliveSockets.set(socket, true);
@@ -460,10 +495,27 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                 );
                                 return;
                             }
+                            const wsMeta = this.socketUserMeta.get(socket);
+                            let abortedForRevocation = false;
                             void Promise.resolve()
-                                .then(() => handler(data.data, socket))
+                                .then(async () => {
+                                    if (wsMeta?.sid && this.authService) {
+                                        const stillActive = await this.authService.isSessionActive(
+                                            wsMeta.sid
+                                        );
+                                        if (!stillActive) {
+                                            abortedForRevocation = true;
+                                            socket.close(1008, "Session revoked");
+                                            return undefined;
+                                        }
+                                    }
+                                    return await handler(data.data, socket);
+                                })
                                 .then((result) => {
-                                    if (socket.readyState === WebSocket.OPEN) {
+                                    if (
+                                        !abortedForRevocation &&
+                                        socket.readyState === WebSocket.OPEN
+                                    ) {
                                         socket.send(
                                             JSON.stringify({
                                                 event: "ws:response",

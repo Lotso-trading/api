@@ -1,18 +1,22 @@
+import {
+    type LoginInput,
+    LoginInputSchema,
+    type SetupAdminInput,
+    SetupAdminInputSchema,
+    type VerifyTwoFactorInput,
+    VerifyTwoFactorInputSchema,
+} from "@lotso-trading/shared";
 import { Body, Controller, Get, Headers, HttpCode, Inject, Post, Req, Res } from "@nestjs/common";
-import { z } from "zod";
 import { Public } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import {
+    type AuthLoginResult,
+    type AuthLoginSuccessResult,
     AuthService,
-    type LoginResult,
     type PublicKeyMetadata,
+    type RequestSessionMetadata,
     type SessionStatus,
 } from "./auth.service.ts";
-
-export const AuthLoginSchema = z.object({
-    password: z.string().min(1, "Le mot de passe est requis").max(256),
-});
-export type AuthLoginInput = z.infer<typeof AuthLoginSchema>;
 
 interface HttpRequestInfo {
     ip?: string;
@@ -51,14 +55,54 @@ function resolveClientKey(req?: HttpRequestInfo): string {
     return req?.ip || "unknown";
 }
 
+function extractRequestMeta(req?: HttpRequestInfo): RequestSessionMetadata {
+    const rawUa = req?.headers?.["user-agent"];
+    const userAgent = Array.isArray(rawUa) ? rawUa[0] : rawUa;
+    return {
+        ipAddress: resolveClientKey(req),
+        userAgent: typeof userAgent === "string" ? userAgent : null,
+    };
+}
+
 @Controller("auth")
 export class AuthController {
     constructor(@Inject(AuthService) private readonly authService: AuthService) {}
+
+    private setSessionCookie(
+        res: HttpResponseCookieWriter,
+        req: HttpRequestInfo,
+        token: string
+    ): void {
+        const cookieHeader = this.authService.buildAuthCookieHeader(
+            token,
+            this.authService.getCookieTtlSeconds(),
+            isHttpsRequest(req)
+        );
+        writeCookieHeader(res, cookieHeader);
+    }
 
     @Public()
     @Get("public-key")
     async getPublicKey(): Promise<PublicKeyMetadata> {
         return await this.authService.getPublicKeyInfo();
+    }
+
+    @Public()
+    @Get("setup/status")
+    async getSetupStatus(): Promise<{ setupRequired: boolean }> {
+        return await this.authService.getSetupStatus();
+    }
+
+    @Public()
+    @Post("setup")
+    async setupInitialAdmin(
+        @Body(new ZodValidationPipe(SetupAdminInputSchema)) dto: SetupAdminInput,
+        @Req() req: HttpRequestInfo,
+        @Res({ passthrough: true }) res: HttpResponseCookieWriter
+    ): Promise<AuthLoginSuccessResult> {
+        const result = await this.authService.setupInitialAdmin(dto, extractRequestMeta(req));
+        this.setSessionCookie(res, req, result.accessToken);
+        return result;
     }
 
     @Public()
@@ -74,29 +118,46 @@ export class AuthController {
     @Post("login")
     @HttpCode(200)
     async login(
-        @Body(new ZodValidationPipe(AuthLoginSchema)) dto: AuthLoginInput,
+        @Body(new ZodValidationPipe(LoginInputSchema)) dto: LoginInput,
         @Req() req: HttpRequestInfo,
         @Res({ passthrough: true }) res: HttpResponseCookieWriter
-    ): Promise<LoginResult> {
-        const result = await this.authService.login(dto.password, resolveClientKey(req));
-        const cookieHeader = this.authService.buildAuthCookieHeader(
-            result.accessToken,
-            this.authService.getCookieTtlSeconds(),
-            isHttpsRequest(req)
-        );
-        writeCookieHeader(res, cookieHeader);
+    ): Promise<AuthLoginResult> {
+        const result = await this.authService.login(dto, extractRequestMeta(req));
+        if (result.authenticated) {
+            this.setSessionCookie(res, req, result.accessToken);
+        }
+        return result;
+    }
+
+    @Public()
+    @Post("2fa/verify")
+    @HttpCode(200)
+    async verifyTwoFactor(
+        @Body(new ZodValidationPipe(VerifyTwoFactorInputSchema)) dto: VerifyTwoFactorInput,
+        @Req() req: HttpRequestInfo,
+        @Res({ passthrough: true }) res: HttpResponseCookieWriter
+    ): Promise<AuthLoginSuccessResult> {
+        const result = await this.authService.verifyTwoFactorLogin(dto, extractRequestMeta(req));
+        this.setSessionCookie(res, req, result.accessToken);
         return result;
     }
 
     @Public()
     @Post("logout")
     @HttpCode(200)
-    logout(
+    async logout(
+        @Headers("authorization") authorization: string | undefined,
+        @Headers("cookie") cookie: string | undefined,
         @Req() req: HttpRequestInfo,
         @Res({ passthrough: true }) res: HttpResponseCookieWriter
-    ): { authenticated: false } {
+    ): Promise<{ authenticated: false }> {
+        const result = await this.authService.logout(
+            authorization,
+            cookie,
+            extractRequestMeta(req)
+        );
         const clearHeader = this.authService.buildAuthCookieHeader("", 0, isHttpsRequest(req));
         writeCookieHeader(res, clearHeader);
-        return { authenticated: false };
+        return result;
     }
 }

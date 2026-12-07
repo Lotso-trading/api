@@ -11,7 +11,6 @@ export interface ApiAuthConfig {
     readonly jwtPublicKey: string;
     readonly jwtKeyId?: string;
     readonly botInternalApiKey: string;
-    readonly dashboardPassword?: string;
     readonly configEncryptionKey?: string;
     readonly jwtTtlSeconds: number;
     readonly cookieSecure: CookieSecureMode;
@@ -36,7 +35,6 @@ export function getAuthConfig(): ApiAuthConfig {
     const jwtPublicKey = normalizePemString(getRequiredEnv("JWT_PUBLIC_KEY"));
     const jwtKeyId = Deno.env.get("JWT_KEY_ID")?.trim() || undefined;
     const botInternalApiKey = getRequiredEnv("BOT_INTERNAL_API_KEY");
-    const dashboardPassword = Deno.env.get("DASHBOARD_PASSWORD")?.trim() || undefined;
     const configEncryptionKey = Deno.env.get("CONFIG_ENCRYPTION_KEY")?.trim() || undefined;
 
     const rawTtl = Deno.env.get("JWT_TTL_SECONDS")?.trim();
@@ -60,7 +58,6 @@ export function getAuthConfig(): ApiAuthConfig {
         jwtPublicKey,
         jwtKeyId,
         botInternalApiKey,
-        dashboardPassword,
         configEncryptionKey,
         jwtTtlSeconds,
         cookieSecure,

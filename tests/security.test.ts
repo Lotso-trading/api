@@ -5,11 +5,14 @@ import {
     BadRequestException,
     type ExecutionContext,
     ForbiddenException,
+    Global,
     Module,
     UnauthorizedException,
 } from "@nestjs/common";
 import { APP_GUARD, HttpAdapterHost, NestFactory, Reflector } from "@nestjs/core";
+import { getConnectionToken } from "@nestjs/mongoose";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
+import type { Model } from "mongoose";
 import { WebSocket as WsClient } from "ws";
 import { ZodError, z } from "zod";
 import {
@@ -38,6 +41,13 @@ import {
     validateRequiredStartupEnv,
     validateStartupSecurityConfig,
 } from "../src/config/env.config.ts";
+import { ConfigModel } from "../src/database/schemas/config.schema.ts";
+import { SystemConfigModel } from "../src/database/schemas/system-config.schema.ts";
+import { type UserDocument, UserModel } from "../src/database/schemas/user.schema.ts";
+import {
+    type UserSessionDocument,
+    UserSessionModel,
+} from "../src/database/schemas/user-session.schema.ts";
 import { AuthModule } from "../src/modules/auth/auth.module.ts";
 import { AuthService } from "../src/modules/auth/auth.service.ts";
 import { HeartbeatInputSchema } from "../src/modules/config/config.controller.ts";
@@ -58,14 +68,90 @@ import { UnresolvedMarketsQuerySchema } from "../src/modules/whale-trades/whale-
 const ED25519_KEYS = await generateAsymmetricKeyPairPem("EdDSA");
 const ES256_KEYS = await generateAsymmetricKeyPairPem("ES256");
 
+const TEST_ADMIN_USERNAME = "secadmin";
+const TEST_ADMIN_PASSWORD = "Correct$Horse2026!";
+
 const TEST_AUTH_CONFIG = {
     jwtPrivateKey: ED25519_KEYS.privateKeyPem,
     jwtPublicKey: ED25519_KEYS.publicKeyPem,
     botInternalApiKey: "super-secret-bot-internal-key",
-    dashboardPassword: "correct-horse-battery-staple",
     jwtTtlSeconds: 3600,
     cookieSecure: "auto" as const,
 } satisfies ApiAuthConfig;
+
+function createInMemorySecurityAuthModels() {
+    const users: Array<Record<string, unknown>> = [];
+    const sessions: Array<Record<string, unknown>> = [];
+
+    const userModel = {
+        countDocuments: () => ({ exec: () => Promise.resolve(users.length) }),
+        findById: (id: string) => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve(users.find((u) => String(u._id) === String(id)) ?? null),
+            }),
+        }),
+        findOne: (filter: Record<string, unknown>) => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve(
+                        users.find((u) => {
+                            const ors = filter.$or as Array<Record<string, unknown>> | undefined;
+                            if (ors) {
+                                return ors.some(
+                                    (c) =>
+                                        (c.username !== undefined && u.username === c.username) ||
+                                        (c.email !== undefined && u.email === c.email)
+                                );
+                            }
+                            return u.username === filter.username;
+                        }) ?? null
+                    ),
+            }),
+        }),
+        create: (doc: Record<string, unknown>) => {
+            const saved = {
+                _id: `sec_user_${users.length + 1}`,
+                ...doc,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+            users.push(saved);
+            return Promise.resolve({ ...saved, toObject: () => saved });
+        },
+        updateOne: (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const target = users.find((u) => String(u._id) === String(filter._id));
+            if (target && update.$set) Object.assign(target, update.$set);
+            return { exec: () => Promise.resolve({ modifiedCount: target ? 1 : 0 }) };
+        },
+    } as unknown as Model<UserDocument>;
+
+    const sessionModel = {
+        findOne: (filter: Record<string, unknown>) => ({
+            lean: () => ({
+                exec: () =>
+                    Promise.resolve(sessions.find((s) => s.sessionId === filter.sessionId) ?? null),
+            }),
+        }),
+        create: (doc: Record<string, unknown>) => {
+            const saved = {
+                _id: `sec_sess_${sessions.length + 1}`,
+                ...doc,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+            sessions.push(saved);
+            return Promise.resolve({ ...saved, toObject: () => saved });
+        },
+        updateOne: (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+            const target = sessions.find((s) => s.sessionId === filter.sessionId);
+            if (target && update.$set) Object.assign(target, update.$set);
+            return { exec: () => Promise.resolve({ modifiedCount: target ? 1 : 0 }) };
+        },
+    } as unknown as Model<UserSessionDocument>;
+
+    return { userModel, sessionModel };
+}
 
 function createExecutionContext(
     handler: (...args: unknown[]) => unknown,
@@ -153,11 +239,18 @@ Deno.test("JWT asymétrique (EdDSA & ES256) - signe, vérifie avec la clé publi
     const edPair = await importJwtKeyPair(ED25519_KEYS.privateKeyPem, ED25519_KEYS.publicKeyPem);
     assertEquals(edPair.algorithm, "EdDSA");
     const edPubOnly = await importJwtPublicKey(edPair.publicKeyPem, "EdDSA", edPair.kid);
-    const { token: edToken } = await signDashboardJwt(edPair, 120, 1_700_000_000);
+    const { token: edToken } = await signDashboardJwt(
+        edPair,
+        120,
+        { sub: "u_1", username: "edadmin", userRole: "ADMIN", sid: "sid_ed", jti: "jti_ed" },
+        1_700_000_000
+    );
 
     const validEd = await verifyDashboardJwt(edToken, edPubOnly, 1_700_000_050);
     assertEquals(validEd?.role, "dashboard");
-    assertEquals(validEd?.sub, "dashboard");
+    assertEquals(validEd?.sub, "u_1");
+    assertEquals(validEd?.userRole, "ADMIN");
+    assertEquals(validEd?.sid, "sid_ed");
 
     // Expiré
     assertEquals(await verifyDashboardJwt(edToken, edPubOnly, 1_700_000_200), null);
@@ -174,22 +267,37 @@ Deno.test("JWT asymétrique (EdDSA & ES256) - signe, vérifie avec la clé publi
     // 2. ECDSA P-256 (ES256) + rejet algorithme croisé
     const esPair = await importJwtKeyPair(ES256_KEYS.privateKeyPem, ES256_KEYS.publicKeyPem);
     assertEquals(esPair.algorithm, "ES256");
-    const { token: esToken } = await signDashboardJwt(esPair, 120, 1_700_000_000);
+    const { token: esToken } = await signDashboardJwt(
+        esPair,
+        120,
+        { sub: "u_2", username: "esadmin", userRole: "OPERATOR", sid: "sid_es", jti: "jti_es" },
+        1_700_000_000
+    );
     const esPubOnly = await importJwtPublicKey(esPair.publicKeyPem);
     assertEquals((await verifyDashboardJwt(esToken, esPubOnly, 1_700_000_050))?.role, "dashboard");
     assertEquals(await verifyDashboardJwt(esToken, edPubOnly, 1_700_000_050), null);
 });
 
-Deno.test("AuthService - authentifie via mot de passe, génère un cookie HttpOnly et limite le brute-force", async () => {
-    const authService = new AuthService(TEST_AUTH_CONFIG);
+Deno.test("AuthService - authentifie via compte MongoDB, génère un cookie HttpOnly et limite le brute-force", async () => {
+    const { userModel, sessionModel } = createInMemorySecurityAuthModels();
+    const authService = new AuthService(TEST_AUTH_CONFIG, userModel, sessionModel);
     await authService.onModuleInit();
 
     const pubInfo = await authService.getPublicKeyInfo();
     assertEquals(pubInfo.algorithm, "EdDSA");
 
-    const loginResult = await authService.login(TEST_AUTH_CONFIG.dashboardPassword, "10.0.0.1");
+    await authService.setupInitialAdmin(
+        { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
+        { ipAddress: "10.0.0.1" }
+    );
+    const loginResult = await authService.login(
+        { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
+        { ipAddress: "10.0.0.1" }
+    );
     assertEquals(loginResult.authenticated, true);
+    if (!loginResult.authenticated) throw new Error("Expected authenticated");
     assertEquals(loginResult.role, "dashboard");
+    assertEquals(loginResult.userRole, "ADMIN");
 
     const httpCookie = authService.buildAuthCookieHeader(loginResult.accessToken, 3600, false);
     assertMatch(httpCookie, new RegExp(`${AUTH_COOKIE_NAME}=`));
@@ -202,14 +310,21 @@ Deno.test("AuthService - authentifie via mot de passe, génère un cookie HttpOn
 
     for (let i = 0; i < 10; i++) {
         await assertRejects(
-            () => authService.login("wrong-password", "10.0.0.2"),
+            () =>
+                authService.login(
+                    { username: `unknown_${i}`, password: "wrong-password" },
+                    { ipAddress: "10.0.0.2" }
+                ),
             UnauthorizedException
         );
     }
 
     let lockedStatus = 0;
     try {
-        await authService.login(TEST_AUTH_CONFIG.dashboardPassword, "10.0.0.2");
+        await authService.login(
+            { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
+            { ipAddress: "10.0.0.2" }
+        );
     } catch (err: unknown) {
         lockedStatus = (err as { getStatus?: () => number }).getStatus?.() ?? 0;
     }
@@ -217,13 +332,14 @@ Deno.test("AuthService - authentifie via mot de passe, génère un cookie HttpOn
 });
 
 Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, clé bot interne et @AllowedRoles/@Public", async () => {
-    const authService = new AuthService(TEST_AUTH_CONFIG);
+    const { userModel, sessionModel } = createInMemorySecurityAuthModels();
+    const authService = new AuthService(TEST_AUTH_CONFIG, userModel, sessionModel);
     await authService.onModuleInit();
     const guard = new AuthGuard(new Reflector(), authService);
     const controller = new TestProtectedController();
-    const { accessToken: token } = await authService.login(
-        TEST_AUTH_CONFIG.dashboardPassword,
-        "test"
+    const { accessToken: token } = await authService.setupInitialAdmin(
+        { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
+        { ipAddress: "test" }
     );
 
     assertEquals(Reflect.getMetadata(IS_PUBLIC_KEY, controller.publicEndpoint), true);
@@ -313,15 +429,16 @@ Deno.test("EventsGateway - bloque l'usurpation role=bot/dryRun et authentifie WS
     Deno.env.set("WS_HOST", "127.0.0.1");
     Deno.env.set("CORS_ORIGIN", "http://localhost:5173");
 
-    const authService = new AuthService(TEST_AUTH_CONFIG);
+    const { userModel, sessionModel } = createInMemorySecurityAuthModels();
+    const authService = new AuthService(TEST_AUTH_CONFIG, userModel, sessionModel);
     await authService.onModuleInit();
     const gateway = new EventsGateway(authService);
     gateway.onModuleInit();
 
     const boundPort = await gateway.whenReady();
-    const { accessToken: token } = await authService.login(
-        TEST_AUTH_CONFIG.dashboardPassword,
-        "ws-test"
+    const { accessToken: token } = await authService.setupInitialAdmin(
+        { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
+        { ipAddress: "ws-test" }
     );
 
     try {
@@ -557,17 +674,48 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
         JWT_PRIVATE_KEY: Deno.env.get("JWT_PRIVATE_KEY"),
         JWT_PUBLIC_KEY: Deno.env.get("JWT_PUBLIC_KEY"),
         BOT_INTERNAL_API_KEY: Deno.env.get("BOT_INTERNAL_API_KEY"),
-        DASHBOARD_PASSWORD: Deno.env.get("DASHBOARD_PASSWORD"),
         CORS_ORIGIN: Deno.env.get("CORS_ORIGIN"),
     };
     Deno.env.set("JWT_PRIVATE_KEY", TEST_AUTH_CONFIG.jwtPrivateKey);
     Deno.env.set("JWT_PUBLIC_KEY", TEST_AUTH_CONFIG.jwtPublicKey);
     Deno.env.set("BOT_INTERNAL_API_KEY", TEST_AUTH_CONFIG.botInternalApiKey);
-    Deno.env.set("DASHBOARD_PASSWORD", TEST_AUTH_CONFIG.dashboardPassword);
     Deno.env.set("CORS_ORIGIN", "http://localhost:5173");
 
+    const { userModel, sessionModel } = createInMemorySecurityAuthModels();
+    const emptyFindOne = () => ({ lean: () => ({ exec: () => Promise.resolve(null) }) });
+    const stubSysConfigModel = {
+        findOne: emptyFindOne,
+        create: (d: Record<string, unknown>) => Promise.resolve(d),
+    };
+    const stubConfigModel = {
+        findOne: emptyFindOne,
+        create: (d: Record<string, unknown>) => Promise.resolve(d),
+    };
+    const fakeModelsMap: Record<string, unknown> = {
+        [UserModel.name]: userModel,
+        [UserSessionModel.name]: sessionModel,
+        [SystemConfigModel.name]: stubSysConfigModel,
+        [ConfigModel.name]: stubConfigModel,
+    };
+    const fakeConnection = {
+        models: fakeModelsMap,
+        model: (name: string) => fakeModelsMap[name],
+    };
+
+    @Global()
     @Module({
-        imports: [AuthModule],
+        providers: [
+            {
+                provide: getConnectionToken(),
+                useValue: fakeConnection,
+            },
+        ],
+        exports: [getConnectionToken()],
+    })
+    class FakeSecurityDatabaseModule {}
+
+    @Module({
+        imports: [FakeSecurityDatabaseModule, AuthModule],
         controllers: [SystemController, TargetsController],
         providers: [
             {
@@ -678,11 +826,25 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
         assertEquals(unauthRes.status, 401);
         await unauthRes.text();
 
-        // 5. Login valide -> 200 + Set-Cookie HttpOnly + JWT vérifiable par la seule clé publique
+        // 5. Setup initial admin + Login valide -> 200 + Set-Cookie HttpOnly + JWT vérifiable par la seule clé publique
+        const setupRes = await fetch(`${baseUrl}/auth/setup`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: TEST_ADMIN_USERNAME,
+                password: TEST_ADMIN_PASSWORD,
+            }),
+        });
+        assertEquals(setupRes.status === 200 || setupRes.status === 201, true);
+        await setupRes.text();
+
         const loginRes = await fetch(`${baseUrl}/auth/login`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ password: TEST_AUTH_CONFIG.dashboardPassword }),
+            body: JSON.stringify({
+                username: TEST_ADMIN_USERNAME,
+                password: TEST_ADMIN_PASSWORD,
+            }),
         });
         assertEquals(loginRes.status, 200);
         const setCookie = loginRes.headers.get("set-cookie") || "";

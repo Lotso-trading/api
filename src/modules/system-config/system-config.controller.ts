@@ -12,6 +12,7 @@ import { type SystemConfigActor, SystemConfigService } from "./system-config.ser
 
 interface AuthPrincipalLike {
     readonly role?: string;
+    readonly userRole?: string;
     readonly sub?: string;
     readonly username?: string;
 }
@@ -20,7 +21,7 @@ function extractActorFromAuth(auth?: AuthPrincipalLike): SystemConfigActor | und
     if (!auth) return undefined;
     const userId = auth.sub?.trim() || undefined;
     const username = auth.username?.trim() || undefined;
-    const role = auth.role?.trim() || undefined;
+    const role = auth.userRole?.trim() || auth.role?.trim() || undefined;
     if (!userId && !username && !role) {
         return undefined;
     }
