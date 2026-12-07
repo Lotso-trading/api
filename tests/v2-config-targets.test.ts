@@ -210,7 +210,7 @@ Deno.test("MetricsService - utilise DEFAULT_RISK_CONFIG.simulatedBalanceUsdc san
     });
 });
 
-Deno.test("ConfigController.updateConfig - exige ADMIN uniquement lorsque dryRun change", async () => {
+Deno.test("ConfigController.updateConfig - bloque VIEWER (403) et exige ADMIN uniquement lorsque dryRun change", async () => {
     let currentDryRun = true;
     const updateCalls: Array<Record<string, unknown>> = [];
 
@@ -225,6 +225,55 @@ Deno.test("ConfigController.updateConfig - exige ADMIN uniquement lorsque dryRun
 
     const controller = new ConfigController(mockConfigService);
 
+    // Métadonnées RBAC : seuls ADMIN et OPERATOR sont autorisés sur PUT /api/config
+    assertEquals(Reflect.getMetadata(ALLOWED_ROLES_KEY, controller.updateConfig), [
+        "ADMIN",
+        "OPERATOR",
+    ]);
+
+    // Vérification AuthGuard avec jetons VIEWER vs OPERATOR vs ADMIN
+    const tokenRoles: Record<string, "VIEWER" | "OPERATOR" | "ADMIN"> = {
+        "tok-viewer": "VIEWER",
+        "tok-operator": "OPERATOR",
+        "tok-admin": "ADMIN",
+    };
+    const stubAuthService = {
+        verifyDashboardToken: (token: string) => {
+            const role = tokenRoles[token];
+            return Promise.resolve(
+                role
+                    ? {
+                          role: "dashboard",
+                          sub: `u_${role.toLowerCase()}`,
+                          username: role.toLowerCase(),
+                          userRole: role,
+                          sid: `sid_${role.toLowerCase()}`,
+                          jti: `jti_${role.toLowerCase()}`,
+                      }
+                    : null
+            );
+        },
+        isSessionActive: () => Promise.resolve(true),
+    } as unknown as AuthService;
+    const guard = new AuthGuard(new Reflector(), stubAuthService);
+    const makeCtx = (token: string) =>
+        ({
+            getHandler: () => controller.updateConfig,
+            getClass: () => ConfigController,
+            switchToHttp: () => ({
+                getRequest: () => ({ headers: { authorization: `Bearer ${token}` } }),
+            }),
+        }) as unknown as Parameters<AuthGuard["canActivate"]>[0];
+
+    await assertRejects(() => guard.canActivate(makeCtx("tok-viewer")), ForbiddenException);
+    assertEquals(await guard.canActivate(makeCtx("tok-operator")), true);
+    assertEquals(await guard.canActivate(makeCtx("tok-admin")), true);
+
+    const viewerReq = {
+        headers: {},
+        auth: { role: "dashboard", userRole: "VIEWER", sub: "u_view", username: "viewer" },
+    } as unknown as RequestWithAuth;
+
     const operatorReq = {
         headers: {},
         auth: { role: "dashboard", userRole: "OPERATOR", sub: "u_op", username: "op" },
@@ -234,6 +283,17 @@ Deno.test("ConfigController.updateConfig - exige ADMIN uniquement lorsque dryRun
         headers: {},
         auth: { role: "dashboard", userRole: "ADMIN", sub: "u_adm", username: "adm" },
     } as unknown as RequestWithAuth;
+
+    // VIEWER ou appel sans rôle suffisant -> ForbiddenException même sans modifier dryRun
+    await assertRejects(
+        () => controller.updateConfig({ fixedTradeAmountUsdc: 25 }, viewerReq),
+        ForbiddenException
+    );
+    await assertRejects(
+        () => controller.updateConfig({ fixedTradeAmountUsdc: 25 }, { headers: {} }),
+        ForbiddenException
+    );
+    assertEquals(updateCalls.length, 0);
 
     // OPERATOR modifie un paramètre normal (sans changer dryRun) -> autorisé
     await controller.updateConfig({ fixedTradeAmountUsdc: 25 }, operatorReq);

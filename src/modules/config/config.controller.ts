@@ -35,15 +35,19 @@ export class ConfigController {
         return await this.configService.getConfig();
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("ADMIN", "OPERATOR")
     @Put()
     async updateConfig(
         @Body(new ZodValidationPipe(UpdateRiskConfigInputSchema)) dto: UpdateRiskConfigInput,
         @Req() req?: RequestWithAuth
     ): Promise<RiskConfig> {
+        const userRole = req?.auth?.userRole;
+        if (userRole !== "ADMIN" && userRole !== "OPERATOR") {
+            throw new ForbiddenException("Privilèges insuffisants pour modifier la configuration.");
+        }
         if (dto.dryRun !== undefined) {
             const current = await this.configService.getConfig();
-            if (dto.dryRun !== current.dryRun && req?.auth?.userRole !== "ADMIN") {
+            if (dto.dryRun !== current.dryRun && userRole !== "ADMIN") {
                 throw new ForbiddenException(
                     "Seul un administrateur peut basculer le mode global LIVE / Simulation."
                 );
