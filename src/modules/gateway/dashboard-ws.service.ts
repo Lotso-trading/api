@@ -10,7 +10,12 @@ import {
     WalletDepositInputSchema,
     WalletWithdrawInputSchema,
 } from "@lotso-trading/shared";
-import { Injectable, type OnModuleDestroy, type OnModuleInit } from "@nestjs/common";
+import {
+    ForbiddenException,
+    Injectable,
+    type OnModuleDestroy,
+    type OnModuleInit,
+} from "@nestjs/common";
 import { z } from "zod";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { BotConfigService } from "../config/config.service.ts";
@@ -181,25 +186,37 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
         // --- Cibles (Targets / Baleines) ---
         this.eventsGateway.registerRpcHandler("targets:list", () => this.targetsService.findAll());
 
-        this.eventsGateway.registerRpcHandler("targets:create", async (raw) => {
-            const dto = AddTargetInputSchema.parse(raw);
-            return await this.targetsService.create(dto);
-        });
+        this.eventsGateway.registerRpcHandler(
+            "targets:create",
+            async (raw) => {
+                const dto = AddTargetInputSchema.parse(raw);
+                return await this.targetsService.create(dto);
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
 
-        this.eventsGateway.registerRpcHandler("targets:update", async (raw) => {
-            const parsed = TargetUpdatePayloadSchema.parse(raw);
-            const id = this.objectIdPipe.transform(parsed.id);
-            const { id: _ignored, ...rest } = parsed;
-            const dto = UpdateTargetInputSchema.parse(rest);
-            return await this.targetsService.update(id, dto);
-        });
+        this.eventsGateway.registerRpcHandler(
+            "targets:update",
+            async (raw) => {
+                const parsed = TargetUpdatePayloadSchema.parse(raw);
+                const id = this.objectIdPipe.transform(parsed.id);
+                const { id: _ignored, ...rest } = parsed;
+                const dto = UpdateTargetInputSchema.parse(rest);
+                return await this.targetsService.update(id, dto);
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
 
-        this.eventsGateway.registerRpcHandler("targets:delete", async (raw) => {
-            const { id: rawId } = TargetIdPayloadSchema.parse(raw);
-            const id = this.objectIdPipe.transform(rawId);
-            const deleted = await this.targetsService.delete(id);
-            return { deleted };
-        });
+        this.eventsGateway.registerRpcHandler(
+            "targets:delete",
+            async (raw) => {
+                const { id: rawId } = TargetIdPayloadSchema.parse(raw);
+                const id = this.objectIdPipe.transform(rawId);
+                const deleted = await this.targetsService.delete(id);
+                return { deleted };
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
 
         // --- Positions Ouvertes & Clôturées ---
         this.eventsGateway.registerRpcHandler("positions:list", () =>
@@ -225,8 +242,10 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
             });
         });
 
-        this.eventsGateway.registerRpcHandler("positions:sync-request", () =>
-            this.positionsService.requestPositionSync()
+        this.eventsGateway.registerRpcHandler(
+            "positions:sync-request",
+            () => this.positionsService.requestPositionSync(),
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
         );
 
         // --- Trades ---
@@ -235,27 +254,57 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
             return await this.tradesService.findAll(query);
         });
 
-        this.eventsGateway.registerRpcHandler("trades:reset-simulation", () =>
-            this.tradesService.resetSimulation()
+        this.eventsGateway.registerRpcHandler(
+            "trades:reset-simulation",
+            () => this.tradesService.resetSimulation(),
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
         );
 
         // --- Configuration & Portefeuille Virtuel ---
         this.eventsGateway.registerRpcHandler("config:get", () => this.configService.getConfig());
 
-        this.eventsGateway.registerRpcHandler("config:update", async (raw) => {
-            const dto = UpdateRiskConfigInputSchema.parse(raw);
-            return await this.configService.updateConfig(dto);
-        });
+        this.eventsGateway.registerRpcHandler(
+            "config:update",
+            async (raw, _socket, principal) => {
+                if (
+                    principal.role !== "user" ||
+                    (principal.userRole !== "ADMIN" && principal.userRole !== "OPERATOR")
+                ) {
+                    throw new ForbiddenException(
+                        "Privilèges insuffisants pour modifier la configuration."
+                    );
+                }
+                const dto = UpdateRiskConfigInputSchema.parse(raw);
+                if (dto.dryRun !== undefined) {
+                    const current = await this.configService.getConfig();
+                    if (dto.dryRun !== current.dryRun && principal.userRole !== "ADMIN") {
+                        throw new ForbiddenException(
+                            "Seul un administrateur peut basculer le mode global LIVE / Simulation."
+                        );
+                    }
+                }
+                return await this.configService.updateConfig(dto);
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
 
-        this.eventsGateway.registerRpcHandler("config:wallet-deposit", async (raw) => {
-            const dto = WalletDepositInputSchema.parse(raw);
-            return await this.configService.adjustVirtualWallet("DEPOSIT", dto.amountUsdc);
-        });
+        this.eventsGateway.registerRpcHandler(
+            "config:wallet-deposit",
+            async (raw) => {
+                const dto = WalletDepositInputSchema.parse(raw);
+                return await this.configService.adjustVirtualWallet("DEPOSIT", dto.amountUsdc);
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
 
-        this.eventsGateway.registerRpcHandler("config:wallet-withdraw", async (raw) => {
-            const dto = WalletWithdrawInputSchema.parse(raw);
-            return await this.configService.adjustVirtualWallet("WITHDRAW", dto.amountUsdc);
-        });
+        this.eventsGateway.registerRpcHandler(
+            "config:wallet-withdraw",
+            async (raw) => {
+                const dto = WalletWithdrawInputSchema.parse(raw);
+                return await this.configService.adjustVirtualWallet("WITHDRAW", dto.amountUsdc);
+            },
+            { allowedRoles: ["ADMIN", "OPERATOR"] }
+        );
     }
 
     private scheduleFlush(): void {

@@ -1,12 +1,14 @@
 import type { IncomingMessage } from "node:http";
 import type { UserRole } from "@lotso-trading/shared";
 import {
+    ForbiddenException,
     HttpException,
     Inject,
     Injectable,
     type OnModuleDestroy,
     type OnModuleInit,
     Optional,
+    UnauthorizedException,
 } from "@nestjs/common";
 import { WebSocket, WebSocketServer } from "ws";
 import { ZodError } from "zod";
@@ -26,13 +28,37 @@ const BOT_RELEVANT_EVENTS = new Set([
     "bot:check-resolutions",
 ]);
 
-export type WsRpcHandler = (data: unknown, socket: WebSocket) => Promise<unknown> | unknown;
+export interface GuestSocketPrincipal {
+    readonly role: "guest";
+}
 
-export interface WsUserMetadata {
+export interface UserSocketPrincipal {
+    readonly role: "user";
     readonly userId: string;
     readonly username: string;
     readonly userRole: UserRole;
     readonly sid: string;
+}
+
+export interface BotSocketPrincipal {
+    readonly role: "bot";
+}
+
+export type SocketPrincipal = GuestSocketPrincipal | UserSocketPrincipal | BotSocketPrincipal;
+
+export type WsRpcHandler = (
+    data: unknown,
+    socket: WebSocket,
+    principal: SocketPrincipal
+) => Promise<unknown> | unknown;
+
+export interface WsRpcHandlerOptions {
+    readonly allowedRoles?: readonly AuthRole[];
+}
+
+interface RegisteredRpcHandler {
+    readonly handler: WsRpcHandler;
+    readonly allowedRoles?: readonly AuthRole[];
 }
 
 function formatWsRpcError(err: unknown): { code: string; message: string } {
@@ -49,6 +75,12 @@ function formatWsRpcError(err: unknown): { code: string; message: string } {
             const raw = (response as { message?: unknown }).message;
             if (Array.isArray(raw)) message = raw.join(", ");
             else if (typeof raw === "string") message = raw;
+        }
+        if (err instanceof UnauthorizedException) {
+            return { code: "UNAUTHORIZED", message };
+        }
+        if (err instanceof ForbiddenException) {
+            return { code: "FORBIDDEN", message };
         }
         return { code: err.name || "HTTP_EXCEPTION", message };
     }
@@ -127,12 +159,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     private readonly dashboardSubscribeListeners = new Set<
         (socket: WebSocket, subscription: Record<string, unknown>) => void
     >();
-    private readonly rpcHandlers = new Map<string, WsRpcHandler>();
+    private readonly rpcHandlers = new Map<string, RegisteredRpcHandler>();
     private readonly dashboardSubscriptions = new WeakMap<WebSocket, Record<string, unknown>>();
-    private readonly verifiedRequestRoles = new WeakMap<IncomingMessage, AuthRole>();
-    private readonly verifiedRequestUserMeta = new WeakMap<IncomingMessage, WsUserMetadata>();
-    private readonly socketRoles = new WeakMap<WebSocket, AuthRole>();
-    private readonly socketUserMeta = new WeakMap<WebSocket, WsUserMetadata>();
+    private readonly verifiedRequestPrincipals = new WeakMap<IncomingMessage, SocketPrincipal>();
+    private readonly socketPrincipals = new WeakMap<WebSocket, SocketPrincipal>();
     private readonly aliveSockets = new WeakMap<WebSocket, boolean>();
     private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     private listeningPromise: Promise<number> | null = null;
@@ -160,8 +190,18 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         this.dashboardSubscribeListeners.add(listener);
     }
 
-    registerRpcHandler(action: string, handler: WsRpcHandler): void {
-        this.rpcHandlers.set(action, handler);
+    registerRpcHandler(
+        action: string,
+        handler: WsRpcHandler,
+        options?: WsRpcHandlerOptions | readonly AuthRole[]
+    ): void {
+        const allowedRoles = Array.isArray(options)
+            ? options
+            : (options as WsRpcHandlerOptions | undefined)?.allowedRoles;
+        this.rpcHandlers.set(action, {
+            handler,
+            ...(allowedRoles && allowedRoles.length > 0 ? { allowedRoles } : {}),
+        });
     }
 
     hasConnectedDashboards(): boolean {
@@ -195,6 +235,25 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                 client.send(message);
             }
         }
+    }
+
+    sendToUsers(
+        event: string,
+        payload: unknown,
+        predicate?: (principal: UserSocketPrincipal) => boolean
+    ): number {
+        if (this.dashboardSockets.size === 0) return 0;
+        const message = JSON.stringify({ event, data: payload, timestamp: Date.now() });
+        let sentCount = 0;
+        for (const client of this.dashboardSockets) {
+            if (client.readyState !== WebSocket.OPEN) continue;
+            const principal = this.socketPrincipals.get(client);
+            if (principal?.role !== "user") continue;
+            if (predicate && !predicate(principal)) continue;
+            client.send(message);
+            sentCount++;
+        }
+        return sentCount;
     }
 
     onBotPresenceChange(listener: (isOnline: boolean) => void): void {
@@ -263,8 +322,13 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         this.configuredDryRun = dryRun;
     }
 
-    getSocketUserMetadata(socket: WebSocket): WsUserMetadata | undefined {
-        return this.socketUserMeta.get(socket);
+    getSocketPrincipal(socket: WebSocket): SocketPrincipal | undefined {
+        return this.socketPrincipals.get(socket);
+    }
+
+    getSocketUserMetadata(socket: WebSocket): UserSocketPrincipal | undefined {
+        const principal = this.socketPrincipals.get(socket);
+        return principal?.role === "user" ? principal : undefined;
     }
 
     private async authenticateUpgradeRequest(
@@ -273,7 +337,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         isTlsSocket: boolean,
         allowedOrigins: Set<string>
     ): Promise<
-        | { allowed: true; role: AuthRole; userMeta?: WsUserMetadata }
+        | { allowed: true; principal: SocketPrincipal }
         | { allowed: false; code: number; reason: string }
     > {
         if (!this.authService) {
@@ -282,13 +346,29 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
 
         const headers = req.headers as Record<string, string | string[] | undefined>;
         const botKeyHeader = readHeaderValue(headers, "x-bot-api-key")?.trim();
+        const botTimestampHeader = readHeaderValue(headers, "x-bot-timestamp");
+        const botSignatureHeader = readHeaderValue(headers, "x-bot-signature");
 
-        if (botKeyHeader !== undefined && botKeyHeader.length > 0) {
-            const isValidBotKey = await this.authService.verifyBotKey(botKeyHeader);
-            if (!isValidBotKey) {
+        if (
+            (botKeyHeader !== undefined && botKeyHeader.length > 0) ||
+            botTimestampHeader !== undefined ||
+            botSignatureHeader !== undefined
+        ) {
+            const isValidBot =
+                typeof this.authService.verifyBotRequest === "function"
+                    ? await this.authService.verifyBotRequest({
+                          apiKey: botKeyHeader,
+                          timestamp: botTimestampHeader,
+                          signature: botSignatureHeader,
+                          method: req.method ?? "GET",
+                          url: req.url ?? "/",
+                          ipAddress: req.socket?.remoteAddress,
+                      })
+                    : await this.authService.verifyBotKey(botKeyHeader);
+            if (!isValidBot) {
                 return { allowed: false, code: 401, reason: "Unauthorized" };
             }
-            return { allowed: true, role: "bot" };
+            return { allowed: true, principal: { role: "bot" } };
         }
 
         const hostHeader = readHeaderValue(headers, "host");
@@ -308,27 +388,41 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
             return { allowed: false, code: 403, reason: "Forbidden Origin" };
         }
 
-        const authHeader = readHeaderValue(headers, "authorization");
-        const cookieHeader = readHeaderValue(headers, "cookie");
-        const token =
-            extractBearerToken(authHeader) ?? extractCookieValue(cookieHeader, AUTH_COOKIE_NAME);
-        if (!token) {
+        let requestedRoleParam: string | null = null;
+        try {
+            const parsedUrl = new URL(req.url || "/", "http://localhost");
+            requestedRoleParam = parsedUrl.searchParams.get("role");
+        } catch {
+            requestedRoleParam = null;
+        }
+        if (requestedRoleParam === "bot") {
             return { allowed: false, code: 401, reason: "Unauthorized" };
         }
 
-        const payload = await this.authService.verifyDashboardToken(token);
-        if (!payload) {
-            return { allowed: false, code: 401, reason: "Unauthorized" };
+        const authHeader = readHeaderValue(headers, "authorization");
+        const cookieHeader = readHeaderValue(headers, "cookie");
+        const bearerToken = extractBearerToken(authHeader);
+        const cookieToken = extractCookieValue(cookieHeader, AUTH_COOKIE_NAME);
+        const token = bearerToken ?? cookieToken;
+
+        if (!token) {
+            return { allowed: true, principal: { role: "guest" } };
         }
-        const sessionActive = await this.authService.isSessionActive(payload.sid);
-        if (!sessionActive) {
-            return { allowed: false, code: 401, reason: "Unauthorized" };
+
+        const payload = await this.authService.verifyDashboardToken(token);
+        const sessionActive = payload ? await this.authService.isSessionActive(payload.sid) : false;
+
+        if (!payload || !sessionActive) {
+            if (bearerToken) {
+                return { allowed: false, code: 401, reason: "Unauthorized" };
+            }
+            return { allowed: true, principal: { role: "guest" } };
         }
 
         return {
             allowed: true,
-            role: "dashboard",
-            userMeta: {
+            principal: {
+                role: "user",
                 userId: payload.sub,
                 username: payload.username,
                 userRole: payload.userRole,
@@ -359,10 +453,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                 callback(false, result.code, result.reason);
                                 return;
                             }
-                            this.verifiedRequestRoles.set(info.req, result.role);
-                            if (result.userMeta) {
-                                this.verifiedRequestUserMeta.set(info.req, result.userMeta);
-                            }
+                            this.verifiedRequestPrincipals.set(info.req, result.principal);
                             callback(true);
                         })
                         .catch(() => {
@@ -401,29 +492,35 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
             }, WS_HEARTBEAT_INTERVAL_MS);
 
             this.wss.on("connection", (socket: WebSocket, req: IncomingMessage) => {
-                const authenticatedRole = this.verifiedRequestRoles.get(req);
-                if (!authenticatedRole) {
+                const principal = this.verifiedRequestPrincipals.get(req);
+                if (!principal) {
                     socket.close(4001, "Unauthorized");
                     return;
                 }
 
-                this.socketRoles.set(socket, authenticatedRole);
-                const userMeta = this.verifiedRequestUserMeta.get(req);
-                if (userMeta) {
-                    this.socketUserMeta.set(socket, userMeta);
-                }
+                this.socketPrincipals.set(socket, principal);
                 this.aliveSockets.set(socket, true);
                 socket.on("pong", () => {
                     this.aliveSockets.set(socket, true);
                 });
 
-                if (authenticatedRole === "dashboard") {
+                const isDashboardClient = principal.role === "guest" || principal.role === "user";
+                if (isDashboardClient) {
                     this.dashboardSockets.add(socket);
                 }
 
-                socket.send(JSON.stringify({ event: "connected", timestamp: Date.now() }));
+                socket.send(
+                    JSON.stringify({
+                        event: "connected",
+                        data:
+                            principal.role === "user"
+                                ? { role: principal.role, userRole: principal.userRole }
+                                : { role: principal.role },
+                        timestamp: Date.now(),
+                    })
+                );
 
-                if (authenticatedRole === "dashboard") {
+                if (isDashboardClient) {
                     for (const listener of this.dashboardConnectListeners) {
                         try {
                             listener(socket);
@@ -433,12 +530,17 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                     }
                 }
 
-                const url = new URL(req.url || "", `http://localhost:${this.getBoundPort()}`);
-                const isBotByUrl = url.searchParams.get("role") === "bot";
-                const versionFromUrl = url.searchParams.get("version");
-                const dryRunFromUrl = url.searchParams.get("dryRun");
+                let parsedUrl: URL;
+                try {
+                    parsedUrl = new URL(req.url || "/", `http://localhost:${this.getBoundPort()}`);
+                } catch {
+                    parsedUrl = new URL("/", `http://localhost:${this.getBoundPort()}`);
+                }
+                const isBotByUrl = parsedUrl.searchParams.get("role") === "bot";
+                const versionFromUrl = parsedUrl.searchParams.get("version");
+                const dryRunFromUrl = parsedUrl.searchParams.get("dryRun");
 
-                if (authenticatedRole === "bot" && isBotByUrl) {
+                if (principal.role === "bot" && isBotByUrl) {
                     if (versionFromUrl) {
                         this.setBotVersion(versionFromUrl);
                     }
@@ -459,8 +561,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                             action?: unknown;
                             data?: unknown;
                         };
+                        const currentPrincipal = this.socketPrincipals.get(socket);
+
                         if (data?.event === "bot:identify" || data?.role === "bot") {
-                            if (this.socketRoles.get(socket) !== "bot") {
+                            if (currentPrincipal?.role !== "bot") {
                                 console.warn(
                                     "[EventsGateway] Tentative non autorisée d'identification bot bloquée"
                                 );
@@ -478,7 +582,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                         }
 
                         if (data?.event === "ws:request") {
-                            if (this.socketRoles.get(socket) !== "dashboard") {
+                            if (!currentPrincipal || currentPrincipal.role === "bot") {
                                 socket.close(1008, "Forbidden");
                                 return;
                             }
@@ -489,8 +593,8 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                             if (!requestId || !action) {
                                 return;
                             }
-                            const handler = this.rpcHandlers.get(action);
-                            if (!handler) {
+                            const registered = this.rpcHandlers.get(action);
+                            if (!registered) {
                                 socket.send(
                                     JSON.stringify({
                                         event: "ws:response",
@@ -504,25 +608,63 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                 );
                                 return;
                             }
-                            const wsMeta = this.socketUserMeta.get(socket);
-                            let abortedForRevocation = false;
+
+                            let closedForRevocation = false;
                             void Promise.resolve()
                                 .then(async () => {
-                                    if (wsMeta?.sid && this.authService) {
+                                    if (currentPrincipal.role === "user" && this.authService) {
                                         const stillActive = await this.authService.isSessionActive(
-                                            wsMeta.sid
+                                            currentPrincipal.sid
                                         );
                                         if (!stillActive) {
-                                            abortedForRevocation = true;
-                                            socket.close(1008, "Session revoked");
+                                            closedForRevocation = true;
+                                            if (socket.readyState === WebSocket.OPEN) {
+                                                socket.send(
+                                                    JSON.stringify({
+                                                        event: "ws:response",
+                                                        requestId,
+                                                        ok: false,
+                                                        error: {
+                                                            code: "UNAUTHORIZED",
+                                                            message: "Session révoquée ou expirée",
+                                                        },
+                                                    })
+                                                );
+                                                socket.close(4001, "Session revoked");
+                                            }
                                             return undefined;
                                         }
                                     }
-                                    return await handler(data.data, socket);
+
+                                    if (
+                                        registered.allowedRoles &&
+                                        registered.allowedRoles.length > 0
+                                    ) {
+                                        if (currentPrincipal.role === "guest") {
+                                            throw new UnauthorizedException(
+                                                "Authentification requise"
+                                            );
+                                        }
+                                        if (
+                                            !registered.allowedRoles.includes(
+                                                currentPrincipal.userRole
+                                            )
+                                        ) {
+                                            throw new ForbiddenException(
+                                                "Privilèges insuffisants pour cette action"
+                                            );
+                                        }
+                                    }
+
+                                    return await registered.handler(
+                                        data.data,
+                                        socket,
+                                        currentPrincipal
+                                    );
                                 })
                                 .then((result) => {
                                     if (
-                                        !abortedForRevocation &&
+                                        !closedForRevocation &&
                                         socket.readyState === WebSocket.OPEN
                                     ) {
                                         socket.send(
@@ -536,7 +678,10 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                     }
                                 })
                                 .catch((err: unknown) => {
-                                    if (socket.readyState === WebSocket.OPEN) {
+                                    if (
+                                        !closedForRevocation &&
+                                        socket.readyState === WebSocket.OPEN
+                                    ) {
                                         socket.send(
                                             JSON.stringify({
                                                 event: "ws:response",
@@ -551,7 +696,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                         }
 
                         if (data?.event === "ws:subscribe") {
-                            if (this.socketRoles.get(socket) !== "dashboard") {
+                            if (!currentPrincipal || currentPrincipal.role === "bot") {
                                 socket.close(1008, "Forbidden");
                                 return;
                             }
@@ -594,7 +739,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
     }
 
     private registerBotSocket(socket: WebSocket): void {
-        if (this.socketRoles.get(socket) !== "bot") return;
+        if (this.socketPrincipals.get(socket)?.role !== "bot") return;
         if (!this.botSockets.has(socket)) {
             const wasEmpty = this.botSockets.size === 0;
             this.botSockets.add(socket);
@@ -659,8 +804,9 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
         const sendToBot = BOT_RELEVANT_EVENTS.has(event);
         for (const client of this.wss.clients) {
             if (client.readyState !== WebSocket.OPEN) continue;
-            const role = this.socketRoles.get(client);
-            if (!sendToBot && role === "bot") continue;
+            const principal = this.socketPrincipals.get(client);
+            if (!principal) continue;
+            if (!sendToBot && principal.role === "bot") continue;
             client.send(message);
         }
     }

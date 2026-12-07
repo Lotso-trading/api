@@ -6,7 +6,7 @@ import {
     type SyncRequestResponse,
 } from "@lotso-trading/shared";
 import { Body, Controller, Get, Param, Post, Query } from "@nestjs/common";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import {
@@ -24,13 +24,13 @@ import { PositionsService } from "./positions.service.ts";
 export class PositionsController {
     constructor(private readonly positionsService: PositionsService) {}
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get()
     async findAll(): Promise<OpenPosition[]> {
         return await this.positionsService.findAll();
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get("closed-summary")
     async getClosedSummary(
         @Query(new ZodValidationPipe(ClosedSummaryQuerySchema)) query: ClosedSummaryQuery
@@ -38,7 +38,7 @@ export class PositionsController {
         return await this.positionsService.getClosedSummary(query.since);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get("closed")
     async findClosed(
         @Query(new ZodValidationPipe(ClosedPositionsOptionalQuerySchema))
@@ -70,19 +70,19 @@ export class PositionsController {
         return await this.positionsService.findClosed();
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @AllowedRoles("OPERATOR", "ADMIN", "bot")
     @Get("unredeemed")
     async findUnredeemed(): Promise<OpenPosition[]> {
         return await this.positionsService.findUnredeemedWinningPositions();
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("sync-request")
     requestSync(): SyncRequestResponse {
         return this.positionsService.requestPositionSync();
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("settle")
     settle(): SyncRequestResponse {
         return this.positionsService.requestPositionSync();
@@ -106,7 +106,7 @@ export class PositionsController {
         return await this.positionsService.recordPositionRedeemed(conditionId, body.txHash);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get(":id")
     async findById(@Param("id", ParseObjectIdPipe) id: string): Promise<OpenPosition> {
         return await this.positionsService.findById(id);

@@ -26,7 +26,7 @@ import {
 } from "../src/database/schemas/system-log.schema.ts";
 import { UserSchema } from "../src/database/schemas/user.schema.ts";
 import { UserSessionSchema } from "../src/database/schemas/user-session.schema.ts";
-import type { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
+import type { EventsGateway, UserSocketPrincipal } from "../src/modules/gateway/events.gateway.ts";
 import { LogsController, PruneLogsQuerySchema } from "../src/modules/logs/logs.controller.ts";
 import type { CreateSystemLogInput } from "../src/modules/logs/logs.service.ts";
 import { type LogsQueryOptions, LogsService } from "../src/modules/logs/logs.service.ts";
@@ -72,9 +72,13 @@ Deno.test("Schémas V2 MongoDB - déclarent les champs par défaut et tous les i
     assertEquals(findSchemaIndex(logIndexes, { createdAtDate: 1 })?.expireAfterSeconds, 30 * 86400);
 });
 
-Deno.test("LogsService.record - sanitise details, tronque la stack > 4000 chars et diffuse uniquement aux dashboards", async () => {
+Deno.test("LogsService.record - sanitise details, tronque la stack > 4000 chars et diffuse via sendToUsers selon rôle", async () => {
     const persistedDocs: Array<Record<string, unknown>> = [];
-    const dashboardEmissions: Array<{ event: string; payload: unknown }> = [];
+    const userEmissions: Array<{
+        event: string;
+        payload: unknown;
+        deliveredToRoles: string[];
+    }> = [];
     let botBroadcastCalls = 0;
 
     const mockLogModel = {
@@ -88,9 +92,26 @@ Deno.test("LogsService.record - sanitise details, tronque la stack > 4000 chars 
         },
     };
 
+    const samplePrincipals: UserSocketPrincipal[] = [
+        { role: "user", userId: "u_adm", username: "adm", userRole: "ADMIN", sid: "s1" },
+        { role: "user", userId: "u_op", username: "op", userRole: "OPERATOR", sid: "s2" },
+        { role: "user", userId: "u_view", username: "view", userRole: "VIEWER", sid: "s3" },
+    ];
+
     const mockGateway = {
-        sendToDashboards: (event: string, payload: unknown) => {
-            dashboardEmissions.push({ event, payload });
+        sendToUsers: (
+            event: string,
+            payload: unknown,
+            predicate?: (principal: UserSocketPrincipal) => boolean
+        ) => {
+            const delivered = samplePrincipals
+                .filter((p) => (predicate ? predicate(p) : true))
+                .map((p) => p.userRole);
+            userEmissions.push({ event, payload, deliveredToRoles: delivered });
+            return delivered.length;
+        },
+        sendToDashboards: () => {
+            botBroadcastCalls++;
         },
         sendToBots: () => {
             botBroadcastCalls++;
@@ -154,9 +175,18 @@ Deno.test("LogsService.record - sanitise details, tronque la stack > 4000 chars 
     assertMatch(entry.stack ?? "", /\.\.\.\[TRUNCATED\]$/);
 
     assertEquals(botBroadcastCalls, 0);
-    assertEquals(dashboardEmissions.length, 1);
-    assertEquals(dashboardEmissions[0]?.event, "log:created");
-    assertEquals((dashboardEmissions[0]?.payload as { id?: string } | undefined)?.id, "log_1");
+    assertEquals(userEmissions.length, 1);
+    assertEquals(userEmissions[0]?.event, "log:created");
+    assertEquals((userEmissions[0]?.payload as { id?: string } | undefined)?.id, "log_1");
+    assertEquals(userEmissions[0]?.deliveredToRoles, ["ADMIN", "OPERATOR"]);
+
+    await service.record({
+        level: "WARN",
+        source: "AUTH",
+        category: "BOT_AUTH_FAILED",
+        message: "Clé bot invalide",
+    });
+    assertEquals(userEmissions[1]?.deliveredToRoles, ["ADMIN"]);
 });
 
 Deno.test("LogsService.recordBatch - sanitise et insère un lot de logs bot", async () => {
@@ -176,8 +206,9 @@ Deno.test("LogsService.recordBatch - sanitise et insère un lot de logs bot", as
     };
 
     const mockGateway = {
-        sendToDashboards: (event: string) => {
+        sendToUsers: (event: string) => {
             emittedEvents.push(event);
+            return 1;
         },
     } as unknown as EventsGateway;
 

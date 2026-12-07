@@ -11,7 +11,7 @@ import {
 } from "@lotso-trading/shared";
 import { Body, Controller, ForbiddenException, Get, Post, Put, Req } from "@nestjs/common";
 import { z } from "zod";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { BotConfigService } from "./config.service.ts";
@@ -29,7 +29,7 @@ export type HeartbeatInput = z.infer<typeof HeartbeatInputSchema>;
 export class ConfigController {
     constructor(private readonly configService: BotConfigService) {}
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get()
     async getConfig(): Promise<RiskConfig> {
         return await this.configService.getConfig();
@@ -56,7 +56,7 @@ export class ConfigController {
         return await this.configService.updateConfig(dto);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("wallet/deposit")
     async deposit(
         @Body(new ZodValidationPipe(WalletDepositInputSchema)) dto: WalletDepositInput
@@ -64,7 +64,7 @@ export class ConfigController {
         return await this.configService.adjustVirtualWallet("DEPOSIT", dto.amountUsdc);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("wallet/withdraw")
     async withdraw(
         @Body(new ZodValidationPipe(WalletWithdrawInputSchema)) dto: WalletWithdrawInput
@@ -72,7 +72,7 @@ export class ConfigController {
         return await this.configService.adjustVirtualWallet("WITHDRAW", dto.amountUsdc);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("wallet/adjust")
     async adjust(
         @Body(new ZodValidationPipe(WalletAdjustmentInputSchema)) dto: WalletAdjustmentInput

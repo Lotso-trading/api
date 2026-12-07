@@ -91,11 +91,19 @@ export class LogsService {
         private readonly eventsGateway?: EventsGateway
     ) {}
 
+    private emitLogCreated(entry: SystemLogEntry): void {
+        this.eventsGateway?.sendToUsers?.("log:created", entry, (principal) => {
+            if (principal.userRole === "ADMIN") return true;
+            if (principal.userRole === "OPERATOR") return entry.source !== "AUTH";
+            return false;
+        });
+    }
+
     async record(input: CreateSystemLogInput): Promise<SystemLogEntry> {
         const docPayload = this.prepareLogDocument(input);
         const saved = await this.systemLogModel.create(docPayload);
         const entry = this.mapToSystemLogEntry(extractPlainObject(saved));
-        this.eventsGateway?.sendToDashboards?.("log:created", entry);
+        this.emitLogCreated(entry);
         return entry;
     }
 
@@ -109,7 +117,7 @@ export class LogsService {
             const savedDocs = await this.systemLogModel.insertMany(payloads);
             for (const doc of savedDocs) {
                 const entry = this.mapToSystemLogEntry(extractPlainObject(doc));
-                this.eventsGateway?.sendToDashboards?.("log:created", entry);
+                this.emitLogCreated(entry);
             }
             return { insertedCount: savedDocs.length };
         }

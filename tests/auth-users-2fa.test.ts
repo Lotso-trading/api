@@ -20,7 +20,7 @@ import { getConnectionToken } from "@nestjs/mongoose";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
 import type { Model } from "mongoose";
 import { WebSocket as WsClient } from "ws";
-import { AllowedRoles } from "../src/common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../src/common/decorators/auth.decorator.ts";
 import { HttpExceptionFilter } from "../src/common/filters/http-exception.filter.ts";
 import { AuthGuard, type RequestWithAuth } from "../src/common/guards/auth.guard.ts";
 import { TransformInterceptor } from "../src/common/interceptors/transform.interceptor.ts";
@@ -448,8 +448,8 @@ class RbacProbeController {
     @AllowedRoles("ADMIN", "OPERATOR", "VIEWER")
     anyAuthenticatedUser() {}
 
-    @AllowedRoles("dashboard")
-    legacyDashboardRoute() {}
+    @Public()
+    publicReadonlyRoute() {}
 
     @AllowedRoles("bot")
     botOnly() {}
@@ -969,7 +969,7 @@ Deno.test("AuthGuard RBAC & LogsController - applique ADMIN / OPERATOR / VIEWER 
         return req;
     };
 
-    // ADMIN passes ADMIN, OPERATOR|ADMIN, anyUser, legacy dashboard; fails bot
+    // ADMIN passes ADMIN, OPERATOR|ADMIN, anyUser, @Public(); fails bot
     const adminReq = await checkAccess(probe.adminOnly, {
         authorization: `Bearer ${admin.accessToken}`,
     });
@@ -978,13 +978,16 @@ Deno.test("AuthGuard RBAC & LogsController - applique ADMIN / OPERATOR / VIEWER 
     assertEquals(adminReq.auth?.sid, admin.sessionId);
     await checkAccess(probe.operatorOrAdmin, { authorization: `Bearer ${admin.accessToken}` });
     await checkAccess(probe.anyAuthenticatedUser, { authorization: `Bearer ${admin.accessToken}` });
-    await checkAccess(probe.legacyDashboardRoute, { authorization: `Bearer ${admin.accessToken}` });
+    const adminPubReq = await checkAccess(probe.publicReadonlyRoute, {
+        authorization: `Bearer ${admin.accessToken}`,
+    });
+    assertEquals(adminPubReq.auth?.userRole, "ADMIN");
     await assertRejects(
         () => checkAccess(probe.botOnly, { authorization: `Bearer ${admin.accessToken}` }),
         ForbiddenException
     );
 
-    // OPERATOR fails ADMIN; passes OPERATOR|ADMIN, anyUser, legacy dashboard
+    // OPERATOR fails ADMIN; passes OPERATOR|ADMIN, anyUser, @Public()
     await assertRejects(
         () => checkAccess(probe.adminOnly, { authorization: `Bearer ${opLogin.accessToken}` }),
         ForbiddenException
@@ -995,9 +998,12 @@ Deno.test("AuthGuard RBAC & LogsController - applique ADMIN / OPERATOR / VIEWER 
     await checkAccess(probe.anyAuthenticatedUser, {
         authorization: `Bearer ${opLogin.accessToken}`,
     });
-    await checkAccess(probe.legacyDashboardRoute, {
+    const opPubReq = await checkAccess(probe.publicReadonlyRoute, {
         authorization: `Bearer ${opLogin.accessToken}`,
     });
+    assertEquals(opPubReq.auth?.userRole, "OPERATOR");
+    const anonPubReq = await checkAccess(probe.publicReadonlyRoute, {});
+    assertEquals(anonPubReq.auth, undefined);
 
     // VIEWER fails ADMIN & OPERATOR|ADMIN; passes anyUser & legacy dashboard
     await assertRejects(

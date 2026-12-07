@@ -6,7 +6,7 @@ import {
 } from "@lotso-trading/shared";
 import { Body, Controller, Get, Post, Query } from "@nestjs/common";
 import { z } from "zod";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { TradesService } from "./trades.service.ts";
 
@@ -27,7 +27,7 @@ export type TradeExistsQuery = z.infer<typeof TradeExistsQuerySchema>;
 export class TradesController {
     constructor(private readonly tradesService: TradesService) {}
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get("exists")
     async hasExecutedTrade(
         @Query(new ZodValidationPipe(TradeExistsQuerySchema)) query: TradeExistsQuery
@@ -41,7 +41,7 @@ export class TradesController {
         );
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get()
     async findAll(@Query(new ZodValidationPipe(TradesQuerySchema)) query: TradesQuery): Promise<{
         items: ExecutedTrade[];
@@ -61,7 +61,7 @@ export class TradesController {
         return await this.tradesService.recordTrade(trade);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("reset-simulation")
     async resetSimulation(): Promise<{ success: boolean; deletedTradesCount: number }> {
         return await this.tradesService.resetSimulation();

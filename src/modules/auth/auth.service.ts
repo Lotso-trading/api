@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type {
     AuthSessionStatus,
     LoginInput,
@@ -106,6 +107,16 @@ export interface PublicKeyMetadata {
     publicKeyPem: string;
 }
 
+export interface BotRequestVerificationInput {
+    readonly apiKey?: string;
+    readonly timestamp?: string;
+    readonly signature?: string;
+    readonly method?: string;
+    readonly url?: string;
+    readonly ipAddress?: string;
+    readonly nowMs?: number;
+}
+
 interface LoginAttemptBucket {
     failures: number;
     windowStartedAt: number;
@@ -130,6 +141,20 @@ const MAX_ATTEMPT_BUCKETS = 1000;
 const SESSION_CACHE_TTL_MS = 15_000;
 const MAX_SESSION_CACHE_SIZE = 2000;
 const LAST_SEEN_UPDATE_INTERVAL_MS = 60_000;
+const BOT_HMAC_REPLAY_WINDOW_MS = 60_000;
+
+function extractCanonicalBotPath(rawUrl?: string): string {
+    const trimmed = rawUrl?.trim() || "/";
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+        try {
+            return new URL(trimmed).pathname || "/";
+        } catch {
+            return "/";
+        }
+    }
+    const withoutQuery = trimmed.split("?")[0]?.split("#")[0] ?? "/";
+    return withoutQuery.startsWith("/") ? withoutQuery : `/${withoutQuery}`;
+}
 
 // Empreinte scrypt factice valide pour équilibrer le temps de réponse si l'identifiant est inconnu
 const DUMMY_SCRYPT_HASH = `scrypt:16384$8$1:${"A".repeat(22)}==:${"A".repeat(86)}==`;
@@ -1284,6 +1309,129 @@ export class AuthService implements OnModuleInit {
     async verifyBotKey(candidateKey?: string): Promise<boolean> {
         if (!candidateKey) return false;
         return await constantTimeEquals(candidateKey.trim(), this.config.botInternalApiKey);
+    }
+
+    async verifyBotRequest(input: BotRequestVerificationInput): Promise<boolean> {
+        const method = (input.method?.trim() || "GET").toUpperCase();
+        const path = extractCanonicalBotPath(input.url);
+        const candidateKey = input.apiKey?.trim() ?? "";
+
+        const validKey = await constantTimeEquals(candidateKey, this.config.botInternalApiKey);
+        if (!validKey) {
+            await this.safeRecordLog({
+                level: "WARN",
+                source: "AUTH",
+                category: "BOT_AUTH_FAILED",
+                message: "Échec d'authentification bot : clé API interne invalide ou absente",
+                details: {
+                    reason: "INVALID_API_KEY",
+                    method,
+                    path,
+                    ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                },
+            });
+            return false;
+        }
+
+        const hasTimestampHeader = input.timestamp !== undefined;
+        const hasSignatureHeader = input.signature !== undefined;
+        if (hasTimestampHeader || hasSignatureHeader) {
+            const rawTimestamp = input.timestamp?.trim() ?? "";
+            const rawSignature = input.signature?.trim().toLowerCase() ?? "";
+
+            if (!rawTimestamp || !rawSignature) {
+                await this.safeRecordLog({
+                    level: "WARN",
+                    source: "AUTH",
+                    category: "BOT_AUTH_FAILED",
+                    message: "Échec d'authentification bot : en-tête HMAC incomplet",
+                    details: {
+                        reason: "MISSING_HMAC_HEADER",
+                        method,
+                        path,
+                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                    },
+                });
+                return false;
+            }
+
+            if (!/^\d{1,16}$/.test(rawTimestamp)) {
+                await this.safeRecordLog({
+                    level: "WARN",
+                    source: "AUTH",
+                    category: "BOT_AUTH_FAILED",
+                    message: "Échec d'authentification bot : horodatage HMAC invalide",
+                    details: {
+                        reason: "INVALID_HMAC_TIMESTAMP",
+                        method,
+                        path,
+                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                    },
+                });
+                return false;
+            }
+
+            const timestampMs = Number(rawTimestamp);
+            const nowMs = input.nowMs ?? Date.now();
+            if (
+                !Number.isFinite(timestampMs) ||
+                Math.abs(nowMs - timestampMs) > BOT_HMAC_REPLAY_WINDOW_MS
+            ) {
+                await this.safeRecordLog({
+                    level: "WARN",
+                    source: "AUTH",
+                    category: "BOT_AUTH_FAILED",
+                    message: "Échec d'authentification bot : fenêtre anti-rejeu HMAC dépassée",
+                    details: {
+                        reason: "EXPIRED_HMAC_TIMESTAMP",
+                        method,
+                        path,
+                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                    },
+                });
+                return false;
+            }
+
+            if (!/^[0-9a-f]{64}$/.test(rawSignature)) {
+                await this.safeRecordLog({
+                    level: "WARN",
+                    source: "AUTH",
+                    category: "BOT_AUTH_FAILED",
+                    message: "Échec d'authentification bot : format de signature HMAC invalide",
+                    details: {
+                        reason: "MALFORMED_HMAC_SIGNATURE",
+                        method,
+                        path,
+                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                    },
+                });
+                return false;
+            }
+
+            const canonical = `${rawTimestamp}:${method}:${path}`;
+            const expectedSignature = createHmac("sha256", this.config.botInternalApiKey)
+                .update(canonical)
+                .digest("hex");
+
+            const sigValid = await constantTimeEquals(rawSignature, expectedSignature);
+            if (!sigValid) {
+                await this.safeRecordLog({
+                    level: "WARN",
+                    source: "AUTH",
+                    category: "BOT_AUTH_FAILED",
+                    message: "Échec d'authentification bot : signature HMAC-SHA256 invalide",
+                    details: {
+                        reason: "HMAC_SIGNATURE_MISMATCH",
+                        method,
+                        path,
+                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+                    },
+                });
+                return false;
+            }
+        }
+
+        return true;
     }
 
     async verifyDashboardToken(token?: string | null): Promise<DashboardJwtPayload | null> {

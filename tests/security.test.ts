@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import { assertEquals, assertMatch, assertRejects, assertThrows } from "jsr:@std/assert";
+import { createHmac } from "node:crypto";
 import {
     type ArgumentsHost,
     BadRequestException,
@@ -26,6 +27,7 @@ import { AuthGuard, type RequestWithAuth } from "../src/common/guards/auth.guard
 import { TransformInterceptor } from "../src/common/interceptors/transform.interceptor.ts";
 import { ParseObjectIdPipe } from "../src/common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../src/common/pipes/zod-validation.pipe.ts";
+import { TARGETS_SERVICE_TOKEN } from "../src/common/tokens/service.tokens.ts";
 import {
     constantTimeEquals,
     generateAsymmetricKeyPairPem,
@@ -43,27 +45,52 @@ import {
 } from "../src/config/env.config.ts";
 import { ConfigModel } from "../src/database/schemas/config.schema.ts";
 import { SystemConfigModel } from "../src/database/schemas/system-config.schema.ts";
+import { SystemLogModel } from "../src/database/schemas/system-log.schema.ts";
 import { type UserDocument, UserModel } from "../src/database/schemas/user.schema.ts";
 import {
     type UserSessionDocument,
     UserSessionModel,
 } from "../src/database/schemas/user-session.schema.ts";
+import { AuthController } from "../src/modules/auth/auth.controller.ts";
 import { AuthModule } from "../src/modules/auth/auth.module.ts";
 import { AuthService } from "../src/modules/auth/auth.service.ts";
-import { HeartbeatInputSchema } from "../src/modules/config/config.controller.ts";
+import { ConfigController, HeartbeatInputSchema } from "../src/modules/config/config.controller.ts";
+import { BotConfigService } from "../src/modules/config/config.service.ts";
 import { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
-import { PerformanceHistoryQuerySchema } from "../src/modules/metrics/metrics.controller.ts";
+import { EventsModule } from "../src/modules/gateway/events.module.ts";
+import { LogsController } from "../src/modules/logs/logs.controller.ts";
+import { LogsModule } from "../src/modules/logs/logs.module.ts";
+import type { CreateSystemLogInput, LogsService } from "../src/modules/logs/logs.service.ts";
+import {
+    MetricsController,
+    PerformanceHistoryQuerySchema,
+} from "../src/modules/metrics/metrics.controller.ts";
+import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
 import {
     ClosedPositionsOptionalQuerySchema,
     ConditionIdParamSchema,
     RedeemPositionBodySchema,
 } from "../src/modules/positions/dto/positions-query.schema.ts";
+import { PositionsController } from "../src/modules/positions/positions.controller.ts";
+import { PositionsService } from "../src/modules/positions/positions.service.ts";
 import { SystemController } from "../src/modules/system/system.controller.ts";
 import { SystemService } from "../src/modules/system/system.service.ts";
+import { SystemConfigController } from "../src/modules/system-config/system-config.controller.ts";
+import { SystemConfigModule } from "../src/modules/system-config/system-config.module.ts";
 import { TargetsController } from "../src/modules/targets/targets.controller.ts";
 import { TargetsService } from "../src/modules/targets/targets.service.ts";
-import { TradeExistsQuerySchema } from "../src/modules/trades/trades.controller.ts";
-import { UnresolvedMarketsQuerySchema } from "../src/modules/whale-trades/whale-trades.controller.ts";
+import {
+    TradeExistsQuerySchema,
+    TradesController,
+} from "../src/modules/trades/trades.controller.ts";
+import { TradesService } from "../src/modules/trades/trades.service.ts";
+import { AccountController, UsersController } from "../src/modules/users/users.controller.ts";
+import { UsersModule } from "../src/modules/users/users.module.ts";
+import {
+    UnresolvedMarketsQuerySchema,
+    WhaleTradesController,
+} from "../src/modules/whale-trades/whale-trades.controller.ts";
+import { WhaleTradesService } from "../src/modules/whale-trades/whale-trades.service.ts";
 
 const ED25519_KEYS = await generateAsymmetricKeyPairPem("EdDSA");
 const ES256_KEYS = await generateAsymmetricKeyPairPem("ES256");
@@ -85,6 +112,13 @@ function createInMemorySecurityAuthModels() {
 
     const userModel = {
         countDocuments: () => ({ exec: () => Promise.resolve(users.length) }),
+        find: () => ({
+            sort: () => ({
+                lean: () => ({
+                    exec: () => Promise.resolve([...users]),
+                }),
+            }),
+        }),
         findById: (id: string) => ({
             lean: () => ({
                 exec: () =>
@@ -167,6 +201,12 @@ function createExecutionContext(
     } as unknown as ExecutionContext;
 }
 
+function signBotHmac(secret: string, timestamp: string, method: string, path: string): string {
+    return createHmac("sha256", secret)
+        .update(`${timestamp}:${method.toUpperCase()}:${path}`)
+        .digest("hex");
+}
+
 class TestProtectedController {
     @Public()
     publicEndpoint() {}
@@ -174,8 +214,14 @@ class TestProtectedController {
     @AllowedRoles("bot")
     botOnlyEndpoint() {}
 
-    @AllowedRoles("dashboard")
-    dashboardOnlyEndpoint() {}
+    @AllowedRoles("OPERATOR", "ADMIN")
+    operatorOrAdminEndpoint() {}
+
+    @AllowedRoles("ADMIN")
+    adminOnlyEndpoint() {}
+
+    @AllowedRoles("ADMIN", "OPERATOR", "VIEWER")
+    authenticatedUserEndpoint() {}
 
     sharedEndpoint() {}
 }
@@ -331,28 +377,142 @@ Deno.test("AuthService - authentifie via compte MongoDB, génère un cookie Http
     assertEquals(lockedStatus, 429);
 });
 
-Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, clé bot interne et @AllowedRoles/@Public", async () => {
+Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, principal optionnel @Public, HMAC bot et RBAC granulaire", async () => {
     const { userModel, sessionModel } = createInMemorySecurityAuthModels();
-    const authService = new AuthService(TEST_AUTH_CONFIG, userModel, sessionModel);
+    const authLogs: CreateSystemLogInput[] = [];
+    const mockLogsService = {
+        record: (input: CreateSystemLogInput) => {
+            authLogs.push(input);
+            return Promise.resolve({
+                id: `log_${authLogs.length}`,
+                ...input,
+                createdAt: Date.now(),
+            });
+        },
+    } as unknown as Pick<LogsService, "record">;
+    const authService = new AuthService(TEST_AUTH_CONFIG, userModel, sessionModel, mockLogsService);
     await authService.onModuleInit();
     const guard = new AuthGuard(new Reflector(), authService);
     const controller = new TestProtectedController();
-    const { accessToken: token } = await authService.setupInitialAdmin(
+    const { accessToken: adminToken } = await authService.setupInitialAdmin(
         { username: TEST_ADMIN_USERNAME, password: TEST_ADMIN_PASSWORD },
         { ipAddress: "test" }
+    );
+
+    const edPair = await importJwtKeyPair(ED25519_KEYS.privateKeyPem, ED25519_KEYS.publicKeyPem);
+    const operatorDoc = await userModel.create({
+        username: "opuser",
+        passwordHash: "hash",
+        role: "OPERATOR",
+        isActive: true,
+    });
+    const viewerDoc = await userModel.create({
+        username: "viewuser",
+        passwordHash: "hash",
+        role: "VIEWER",
+        isActive: true,
+    });
+    const opSid = "sid_op_guard";
+    const viewSid = "sid_view_guard";
+    await sessionModel.create({
+        sessionId: opSid,
+        userId: String((operatorDoc as { _id?: unknown })._id ?? "sec_user_2"),
+        jti: "jti_op",
+        expiresAt: new Date(Date.now() + 3600_000),
+        revokedAt: null,
+    });
+    await sessionModel.create({
+        sessionId: viewSid,
+        userId: String((viewerDoc as { _id?: unknown })._id ?? "sec_user_3"),
+        jti: "jti_view",
+        expiresAt: new Date(Date.now() + 3600_000),
+        revokedAt: null,
+    });
+    const { token: operatorToken } = await signDashboardJwt(edPair, 3600, {
+        sub: String((operatorDoc as { _id?: unknown })._id ?? "sec_user_2"),
+        username: "opuser",
+        userRole: "OPERATOR",
+        sid: opSid,
+    });
+    const { token: viewerToken } = await signDashboardJwt(edPair, 3600, {
+        sub: String((viewerDoc as { _id?: unknown })._id ?? "sec_user_3"),
+        username: "viewuser",
+        userRole: "VIEWER",
+        sid: viewSid,
+    });
+    const { token: expiredToken } = await signDashboardJwt(
+        edPair,
+        60,
+        {
+            sub: "sec_user_1",
+            username: TEST_ADMIN_USERNAME,
+            userRole: "ADMIN",
+            sid: "sid_expired",
+        },
+        Math.floor(Date.now() / 1000) - 3600
     );
 
     assertEquals(Reflect.getMetadata(IS_PUBLIC_KEY, controller.publicEndpoint), true);
     assertEquals(Reflect.getMetadata(ALLOWED_ROLES_KEY, controller.botOnlyEndpoint), ["bot"]);
 
+    // @Public() sans cookie -> autorisé avec auth === undefined
+    const publicAnonReq: RequestWithAuth = { headers: {} };
     assertEquals(
         await guard.canActivate(
-            createExecutionContext(controller.publicEndpoint, TestProtectedController, {
-                headers: {},
-            })
+            createExecutionContext(
+                controller.publicEndpoint,
+                TestProtectedController,
+                publicAnonReq
+            )
         ),
         true
     );
+    assertEquals(publicAnonReq.auth, undefined);
+
+    // @Public() avec JWT expiré -> autorisé avec auth === undefined (lecture seule visiteur!)
+    const publicExpiredReq: RequestWithAuth = {
+        headers: { cookie: `${AUTH_COOKIE_NAME}=${encodeURIComponent(expiredToken)}` },
+    };
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(
+                controller.publicEndpoint,
+                TestProtectedController,
+                publicExpiredReq
+            )
+        ),
+        true
+    );
+    assertEquals(publicExpiredReq.auth, undefined);
+
+    // @Public() avec cookie valide -> autorisé ET request.auth résolu
+    const publicAuthedReq: RequestWithAuth = {
+        headers: { cookie: `${AUTH_COOKIE_NAME}=${encodeURIComponent(adminToken)}` },
+    };
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(
+                controller.publicEndpoint,
+                TestProtectedController,
+                publicAuthedReq
+            )
+        ),
+        true
+    );
+    assertEquals(publicAuthedReq.auth?.role, "ADMIN");
+    assertEquals(publicAuthedReq.auth?.userRole, "ADMIN");
+
+    // @Public() avec x-bot-api-key valide -> autorisé ET request.auth.role === "bot"
+    const publicBotReq: RequestWithAuth = {
+        headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
+    };
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(controller.publicEndpoint, TestProtectedController, publicBotReq)
+        ),
+        true
+    );
+    assertEquals(publicBotReq.auth?.role, "bot");
 
     await assertRejects(
         () =>
@@ -364,31 +524,76 @@ Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, clé bot interne e
         UnauthorizedException
     );
 
+    // ADMIN passe OPERATOR|ADMIN et ADMIN; refusé sur bot
     const dashCookieReq: RequestWithAuth = {
-        headers: { cookie: `foo=bar; ${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}` },
+        headers: { cookie: `foo=bar; ${AUTH_COOKIE_NAME}=${encodeURIComponent(adminToken)}` },
     };
     assertEquals(
         await guard.canActivate(
             createExecutionContext(
-                controller.dashboardOnlyEndpoint,
+                controller.operatorOrAdminEndpoint,
                 TestProtectedController,
                 dashCookieReq
             )
         ),
         true
     );
-    assertEquals(dashCookieReq.auth?.role, "dashboard");
+    assertEquals(dashCookieReq.auth?.role, "ADMIN");
+    assertEquals(dashCookieReq.auth?.userRole, "ADMIN");
 
     await assertRejects(
         () =>
             guard.canActivate(
                 createExecutionContext(controller.botOnlyEndpoint, TestProtectedController, {
-                    headers: { authorization: `Bearer ${token}` },
+                    headers: { authorization: `Bearer ${adminToken}` },
                 })
             ),
         ForbiddenException
     );
 
+    // OPERATOR passe OPERATOR|ADMIN et authenticatedUser; refusé sur ADMIN
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(controller.operatorOrAdminEndpoint, TestProtectedController, {
+                headers: { authorization: `Bearer ${operatorToken}` },
+            })
+        ),
+        true
+    );
+    await assertRejects(
+        () =>
+            guard.canActivate(
+                createExecutionContext(controller.adminOnlyEndpoint, TestProtectedController, {
+                    headers: { authorization: `Bearer ${operatorToken}` },
+                })
+            ),
+        ForbiddenException
+    );
+
+    // VIEWER passe authenticatedUser; refusé sur OPERATOR|ADMIN et ADMIN
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(controller.authenticatedUserEndpoint, TestProtectedController, {
+                headers: { authorization: `Bearer ${viewerToken}` },
+            })
+        ),
+        true
+    );
+    await assertRejects(
+        () =>
+            guard.canActivate(
+                createExecutionContext(
+                    controller.operatorOrAdminEndpoint,
+                    TestProtectedController,
+                    {
+                        headers: { authorization: `Bearer ${viewerToken}` },
+                    }
+                )
+            ),
+        ForbiddenException
+    );
+
+    // Bot sans HMAC (compatibilité) puis avec HMAC horodaté valide
     const botReq: RequestWithAuth = {
         headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
     };
@@ -400,12 +605,101 @@ Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, clé bot interne e
     );
     assertEquals(botReq.auth?.role, "bot");
 
+    const nowTs = String(Date.now());
+    const validHmacSig = signBotHmac(
+        TEST_AUTH_CONFIG.botInternalApiKey,
+        nowTs,
+        "POST",
+        "/api/trades"
+    );
+    const botHmacReq: RequestWithAuth = {
+        method: "POST",
+        url: "/api/trades?dryRun=true",
+        headers: {
+            "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+            "x-bot-timestamp": nowTs,
+            "x-bot-signature": validHmacSig,
+        },
+    };
+    assertEquals(
+        await guard.canActivate(
+            createExecutionContext(controller.botOnlyEndpoint, TestProtectedController, botHmacReq)
+        ),
+        true
+    );
+
+    // HMAC avec un seul des 2 headers -> 401 + log WARN BOT_AUTH_FAILED
+    const logsBeforeFail = authLogs.length;
     await assertRejects(
         () =>
             guard.canActivate(
-                createExecutionContext(controller.dashboardOnlyEndpoint, TestProtectedController, {
-                    headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
+                createExecutionContext(controller.botOnlyEndpoint, TestProtectedController, {
+                    method: "POST",
+                    url: "/api/trades",
+                    headers: {
+                        "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                        "x-bot-signature": validHmacSig,
+                    },
                 })
+            ),
+        UnauthorizedException
+    );
+    assertEquals(authLogs.length, logsBeforeFail + 1);
+    assertEquals(authLogs.at(-1)?.source, "AUTH");
+    assertEquals(authLogs.at(-1)?.category, "BOT_AUTH_FAILED");
+
+    // HMAC expiré (> 60_000 ms) -> 401 + log WARN BOT_AUTH_FAILED
+    const staleTs = String(Date.now() - 65_000);
+    await assertRejects(
+        () =>
+            guard.canActivate(
+                createExecutionContext(controller.botOnlyEndpoint, TestProtectedController, {
+                    method: "POST",
+                    url: "/api/trades",
+                    headers: {
+                        "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                        "x-bot-timestamp": staleTs,
+                        "x-bot-signature": signBotHmac(
+                            TEST_AUTH_CONFIG.botInternalApiKey,
+                            staleTs,
+                            "POST",
+                            "/api/trades"
+                        ),
+                    },
+                })
+            ),
+        UnauthorizedException
+    );
+    assertEquals(authLogs.at(-1)?.category, "BOT_AUTH_FAILED");
+
+    // HMAC signature altérée -> 401 + log WARN BOT_AUTH_FAILED
+    await assertRejects(
+        () =>
+            guard.canActivate(
+                createExecutionContext(controller.botOnlyEndpoint, TestProtectedController, {
+                    method: "POST",
+                    url: "/api/trades",
+                    headers: {
+                        "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                        "x-bot-timestamp": nowTs,
+                        "x-bot-signature": "0".repeat(64),
+                    },
+                })
+            ),
+        UnauthorizedException
+    );
+    assertEquals(authLogs.at(-1)?.category, "BOT_AUTH_FAILED");
+
+    await assertRejects(
+        () =>
+            guard.canActivate(
+                createExecutionContext(
+                    controller.operatorOrAdminEndpoint,
+                    TestProtectedController,
+                    {
+                        headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
+                    }
+                )
             ),
         ForbiddenException
     );
@@ -419,6 +713,7 @@ Deno.test("AuthGuard - valide JWT asymétrique cookie/Bearer, clé bot interne e
             ),
         UnauthorizedException
     );
+    assertEquals(authLogs.at(-1)?.category, "BOT_AUTH_FAILED");
 });
 
 Deno.test("EventsGateway - bloque l'usurpation role=bot/dryRun et authentifie WS", async () => {
@@ -455,6 +750,20 @@ Deno.test("EventsGateway - bloque l'usurpation role=bot/dryRun et authentifie WS
             client.on("error", reject);
         });
         assertEquals(anonRejected, true);
+        assertEquals(gateway.isBotConnected(), false);
+        assertEquals(gateway.getBotDryRun(), null);
+
+        const guestBotSpoofClose = await new Promise<number>((resolve, reject) => {
+            const client = new WsClient(`ws://127.0.0.1:${boundPort}/ws`, {
+                headers: { Origin: "http://localhost:5173" },
+            });
+            client.on("open", () => {
+                client.send(JSON.stringify({ event: "bot:identify", role: "bot", dryRun: false }));
+            });
+            client.on("close", (code: number) => resolve(code));
+            client.on("error", reject);
+        });
+        assertEquals(guestBotSpoofClose, 1008);
         assertEquals(gateway.isBotConnected(), false);
         assertEquals(gateway.getBotDryRun(), null);
 
@@ -543,11 +852,38 @@ Deno.test("EventsGateway - bloque l'usurpation role=bot/dryRun et authentifie WS
         assertEquals(gateway.getBotDryRun(), null);
         assertEquals(gateway.getBotVersion(), null);
 
+        const botHmacTs = String(Date.now());
+        const botHmacRejected = await new Promise<boolean>((resolve, reject) => {
+            const client = new WsClient(`ws://127.0.0.1:${boundPort}/?role=bot`, {
+                headers: {
+                    "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                    "x-bot-timestamp": botHmacTs,
+                    "x-bot-signature": "f".repeat(64),
+                },
+            });
+            client.on("unexpected-response", (_req: unknown, res: { statusCode?: number }) => {
+                resolve(res.statusCode === 401);
+                client.terminate();
+            });
+            client.on("open", () => {
+                client.close();
+                resolve(false);
+            });
+            client.on("error", reject);
+        });
+        assertEquals(botHmacRejected, true);
+
         await new Promise<void>((resolve, reject) => {
+            const wsTs = String(Date.now());
+            const wsSig = signBotHmac(TEST_AUTH_CONFIG.botInternalApiKey, wsTs, "GET", "/");
             const botSocket = new WsClient(
                 `ws://127.0.0.1:${boundPort}/?role=bot&version=1.2.3&dryRun=false`,
                 {
-                    headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
+                    headers: {
+                        "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                        "x-bot-timestamp": wsTs,
+                        "x-bot-signature": wsSig,
+                    },
                 }
             );
             botSocket.on("open", () => {
@@ -669,19 +1005,116 @@ Deno.test("Pipes & schémas Zod des contrôleurs - rejettent les paramètres inv
     assertThrows(() => perfHistoryPipe.transform({ raw: "yes" }), BadRequestException);
 });
 
-Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key, login HttpOnly, CORS et headers sécurité", async () => {
+Deno.test("Contrôleurs REST - audit complet RBAC (@Public / @AllowedRoles, zéro rôle legacy 'dashboard')", () => {
+    const assertPublic = (proto: object, method: string) => {
+        const handler = (proto as Record<string, unknown>)[method] as object;
+        assertEquals(
+            Reflect.getMetadata(IS_PUBLIC_KEY, handler),
+            true,
+            `${method} must be @Public`
+        );
+        assertEquals(
+            Reflect.getMetadata(ALLOWED_ROLES_KEY, handler),
+            undefined,
+            `${method} must not have @AllowedRoles`
+        );
+    };
+    const assertRoles = (proto: object, method: string, expected: string[]) => {
+        const handler = (proto as Record<string, unknown>)[method] as object;
+        assertEquals(
+            Reflect.getMetadata(ALLOWED_ROLES_KEY, handler),
+            expected,
+            `${method} roles mismatch`
+        );
+    };
+
+    assertPublic(AuthController.prototype, "getPublicKey");
+    assertPublic(AuthController.prototype, "getSetupStatus");
+    assertPublic(AuthController.prototype, "setupInitialAdmin");
+    assertPublic(AuthController.prototype, "getSession");
+    assertPublic(AuthController.prototype, "login");
+    assertPublic(AuthController.prototype, "verifyTwoFactor");
+    assertPublic(AuthController.prototype, "logout");
+    assertPublic(SystemController.prototype, "getVersions");
+
+    assertPublic(TargetsController.prototype, "findAll");
+    assertPublic(TargetsController.prototype, "findById");
+    assertRoles(TargetsController.prototype, "create", ["OPERATOR", "ADMIN", "bot"]);
+    assertRoles(TargetsController.prototype, "update", ["OPERATOR", "ADMIN"]);
+    assertRoles(TargetsController.prototype, "delete", ["OPERATOR", "ADMIN"]);
+
+    assertPublic(PositionsController.prototype, "findAll");
+    assertPublic(PositionsController.prototype, "getClosedSummary");
+    assertPublic(PositionsController.prototype, "findClosed");
+    assertPublic(PositionsController.prototype, "findById");
+    assertRoles(PositionsController.prototype, "findUnredeemed", ["OPERATOR", "ADMIN", "bot"]);
+    assertRoles(PositionsController.prototype, "requestSync", ["OPERATOR", "ADMIN"]);
+    assertRoles(PositionsController.prototype, "settle", ["OPERATOR", "ADMIN"]);
+    assertRoles(PositionsController.prototype, "closePosition", ["bot"]);
+    assertRoles(PositionsController.prototype, "recordRedeem", ["bot"]);
+
+    assertPublic(TradesController.prototype, "hasExecutedTrade");
+    assertPublic(TradesController.prototype, "findAll");
+    assertRoles(TradesController.prototype, "recordTrade", ["bot"]);
+    assertRoles(TradesController.prototype, "resetSimulation", ["OPERATOR", "ADMIN"]);
+
+    assertPublic(MetricsController.prototype, "getMetrics");
+    assertPublic(MetricsController.prototype, "getPerformanceHistory");
+    assertPublic(MetricsController.prototype, "getPerformanceDashboard");
+    assertPublic(MetricsController.prototype, "getPeriodSummary");
+
+    assertPublic(ConfigController.prototype, "getConfig");
+    assertRoles(ConfigController.prototype, "updateConfig", ["ADMIN", "OPERATOR"]);
+    assertRoles(ConfigController.prototype, "deposit", ["OPERATOR", "ADMIN"]);
+    assertRoles(ConfigController.prototype, "withdraw", ["OPERATOR", "ADMIN"]);
+    assertRoles(ConfigController.prototype, "adjust", ["OPERATOR", "ADMIN"]);
+    assertRoles(ConfigController.prototype, "heartbeat", ["bot"]);
+    assertRoles(ConfigController.prototype, "shutdown", ["bot"]);
+
+    assertRoles(WhaleTradesController.prototype, "recordWhaleTrade", ["bot"]);
+    assertRoles(WhaleTradesController.prototype, "getUnresolvedMarkets", [
+        "OPERATOR",
+        "ADMIN",
+        "bot",
+    ]);
+    assertRoles(WhaleTradesController.prototype, "syncResolutions", ["bot"]);
+
+    assertRoles(LogsController.prototype, "findAll", ["OPERATOR", "ADMIN"]);
+    assertRoles(LogsController.prototype, "getStats24h", ["OPERATOR", "ADMIN"]);
+    assertRoles(LogsController.prototype, "recordBotLogs", ["bot"]);
+    assertRoles(LogsController.prototype, "prune", ["ADMIN"]);
+
+    assertEquals(Reflect.getMetadata(ALLOWED_ROLES_KEY, UsersController), ["ADMIN"]);
+    assertEquals(Reflect.getMetadata(ALLOWED_ROLES_KEY, AccountController), [
+        "ADMIN",
+        "OPERATOR",
+        "VIEWER",
+    ]);
+
+    assertRoles(SystemConfigController.prototype, "getPublicConfig", ["ADMIN"]);
+    assertRoles(SystemConfigController.prototype, "updateSystemConfig", ["ADMIN"]);
+    assertRoles(SystemConfigController.prototype, "getBotRuntimeConfig", ["bot"]);
+    assertRoles(SystemConfigController.prototype, "getBotRuntimeTargets", ["bot"]);
+});
+
+Deno.test("Intégration HTTP Fastify/NestJS - lecture seule publique, RBAC VIEWER/OPERATOR/ADMIN, Bot HMAC et CORS", async () => {
     const prevEnv: Record<string, string | undefined> = {
         JWT_PRIVATE_KEY: Deno.env.get("JWT_PRIVATE_KEY"),
         JWT_PUBLIC_KEY: Deno.env.get("JWT_PUBLIC_KEY"),
         BOT_INTERNAL_API_KEY: Deno.env.get("BOT_INTERNAL_API_KEY"),
         CORS_ORIGIN: Deno.env.get("CORS_ORIGIN"),
+        WS_PORT: Deno.env.get("WS_PORT"),
+        WS_HOST: Deno.env.get("WS_HOST"),
     };
     Deno.env.set("JWT_PRIVATE_KEY", TEST_AUTH_CONFIG.jwtPrivateKey);
     Deno.env.set("JWT_PUBLIC_KEY", TEST_AUTH_CONFIG.jwtPublicKey);
     Deno.env.set("BOT_INTERNAL_API_KEY", TEST_AUTH_CONFIG.botInternalApiKey);
     Deno.env.set("CORS_ORIGIN", "http://localhost:5173");
+    Deno.env.set("WS_PORT", "0");
+    Deno.env.set("WS_HOST", "127.0.0.1");
 
     const { userModel, sessionModel } = createInMemorySecurityAuthModels();
+    const recordedSystemLogs: Array<Record<string, unknown>> = [];
     const emptyFindOne = () => ({ lean: () => ({ exec: () => Promise.resolve(null) }) });
     const stubSysConfigModel = {
         findOne: emptyFindOne,
@@ -691,32 +1124,151 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
         findOne: emptyFindOne,
         create: (d: Record<string, unknown>) => Promise.resolve(d),
     };
+    const stubLogModel = {
+        create: (doc: Record<string, unknown>) => {
+            const stored = { _id: `sec_log_${recordedSystemLogs.length + 1}`, ...doc };
+            recordedSystemLogs.push(stored);
+            return Promise.resolve({ ...stored, toObject: () => stored });
+        },
+        insertMany: (docs: Array<Record<string, unknown>>) => {
+            const stored = docs.map((d, i) => ({
+                _id: `sec_log_batch_${recordedSystemLogs.length + i + 1}`,
+                ...d,
+            }));
+            recordedSystemLogs.push(...stored);
+            return Promise.resolve(stored);
+        },
+        find: (filter: Record<string, unknown> = {}) => {
+            const matched = recordedSystemLogs.filter((doc) => {
+                const sourceCond = filter.source as { $nin?: string[] } | string | undefined;
+                if (typeof sourceCond === "string" && doc.source !== sourceCond) return false;
+                if (
+                    sourceCond &&
+                    typeof sourceCond === "object" &&
+                    Array.isArray(sourceCond.$nin) &&
+                    sourceCond.$nin.includes(String(doc.source))
+                ) {
+                    return false;
+                }
+                return true;
+            });
+            return {
+                sort: () => ({
+                    skip: () => ({
+                        limit: () => ({
+                            lean: () => ({ exec: () => Promise.resolve(matched) }),
+                        }),
+                    }),
+                }),
+            };
+        },
+        countDocuments: (filter: Record<string, unknown> = {}) => ({
+            exec: () =>
+                Promise.resolve(
+                    recordedSystemLogs.filter((doc) => {
+                        const sourceCond = filter.source as
+                            | { $nin?: string[] }
+                            | string
+                            | undefined;
+                        if (typeof sourceCond === "string" && doc.source !== sourceCond)
+                            return false;
+                        if (
+                            sourceCond &&
+                            typeof sourceCond === "object" &&
+                            Array.isArray(sourceCond.$nin) &&
+                            sourceCond.$nin.includes(String(doc.source))
+                        ) {
+                            return false;
+                        }
+                        return true;
+                    }).length
+                ),
+        }),
+        aggregate: () => Promise.resolve([]),
+        deleteMany: () => ({ exec: () => Promise.resolve({ deletedCount: 0 }) }),
+    };
+
     const fakeModelsMap: Record<string, unknown> = {
         [UserModel.name]: userModel,
         [UserSessionModel.name]: sessionModel,
         [SystemConfigModel.name]: stubSysConfigModel,
         [ConfigModel.name]: stubConfigModel,
+        [SystemLogModel.name]: stubLogModel,
     };
     const fakeConnection = {
         models: fakeModelsMap,
         model: (name: string) => fakeModelsMap[name],
     };
 
+    let currentDryRun = true;
+    const publicTargetSample = {
+        id: "507f1f77bcf86cd799439011",
+        address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e",
+        alias: "Public Whale",
+        enabled: true,
+        weightMultiplier: 1,
+        simulationMode: false,
+        notifications: {
+            webEnabled: true,
+            discordEnabled: true,
+            notifyOnBuy: true,
+            notifyOnSell: true,
+            notifyOnReject: true,
+            notifyOnClose: true,
+            hasCustomDiscordWebhook: true,
+        },
+        stats: {
+            totalCopiedTrades: 0,
+            totalCopiedVolumeUsdc: 0,
+            realizedPnlUsdc: 0,
+            winRatePercent: 0,
+        },
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_000_000,
+    };
+    const botTargetSample = {
+        ...publicTargetSample,
+        notifications: {
+            ...publicTargetSample.notifications,
+            discordWebhookUrl: "https://discord.com/api/webhooks/123/secret",
+        },
+    };
+    const mockTargetsService = {
+        findAll: () => Promise.resolve([publicTargetSample]),
+        findAllForBot: () => Promise.resolve([botTargetSample]),
+        findById: () => Promise.resolve(publicTargetSample),
+        create: (dto: Record<string, unknown>) =>
+            Promise.resolve({ ...publicTargetSample, ...dto }),
+        update: (_id: string, dto: Record<string, unknown>) =>
+            Promise.resolve({ ...publicTargetSample, ...dto }),
+        delete: () => Promise.resolve(true),
+    };
+
     @Global()
     @Module({
-        providers: [
-            {
-                provide: getConnectionToken(),
-                useValue: fakeConnection,
-            },
-        ],
+        providers: [{ provide: getConnectionToken(), useValue: fakeConnection }],
         exports: [getConnectionToken()],
     })
     class FakeSecurityDatabaseModule {}
 
     @Module({
-        imports: [FakeSecurityDatabaseModule, AuthModule],
-        controllers: [SystemController, TargetsController],
+        imports: [
+            FakeSecurityDatabaseModule,
+            EventsModule,
+            LogsModule,
+            SystemConfigModule,
+            AuthModule,
+            UsersModule,
+        ],
+        controllers: [
+            SystemController,
+            TargetsController,
+            PositionsController,
+            TradesController,
+            MetricsController,
+            ConfigController,
+            WhaleTradesController,
+        ],
         providers: [
             {
                 provide: SystemService,
@@ -730,20 +1282,159 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
                     }),
                 },
             },
+            { provide: TargetsService, useValue: mockTargetsService },
+            { provide: TARGETS_SERVICE_TOKEN, useValue: mockTargetsService },
             {
-                provide: TargetsService,
+                provide: PositionsService,
                 useValue: {
                     findAll: () => Promise.resolve([]),
-                    findById: () => Promise.resolve({}),
-                    create: () => Promise.resolve({}),
-                    update: () => Promise.resolve({}),
-                    delete: () => Promise.resolve(true),
+                    getClosedSummary: () =>
+                        Promise.resolve({
+                            count: 0,
+                            wins: 0,
+                            losses: 0,
+                            cancelled: 0,
+                            totalInvestedUsdc: 0,
+                            totalPayoutUsdc: 0,
+                            totalPnlUsdc: 0,
+                            winRatePercent: 0,
+                            roiPercent: 0,
+                        }),
+                    findClosed: () => Promise.resolve([]),
+                    findClosedPaginated: () =>
+                        Promise.resolve({
+                            items: [],
+                            total: 0,
+                            page: 1,
+                            limit: 20,
+                            totalPages: 1,
+                            totals: {
+                                count: 0,
+                                wins: 0,
+                                losses: 0,
+                                cancelled: 0,
+                                totalInvestedUsdc: 0,
+                                totalPayoutUsdc: 0,
+                                totalPnlUsdc: 0,
+                                winRatePercent: 0,
+                                roiPercent: 0,
+                            },
+                        }),
+                    findUnredeemedWinningPositions: () => Promise.resolve([]),
+                    requestPositionSync: () => ({
+                        requested: true,
+                        botOnline: false,
+                        message: "ok",
+                        requestedAt: Date.now(),
+                    }),
+                    closePosition: () => Promise.resolve(null),
+                    recordPositionRedeemed: () => Promise.resolve({}),
+                    findById: () => Promise.resolve({ id: "507f1f77bcf86cd799439011" }),
                 },
             },
             {
-                provide: APP_GUARD,
-                useClass: AuthGuard,
+                provide: TradesService,
+                useValue: {
+                    hasExecutedTrade: () => Promise.resolve({ exists: false }),
+                    findAll: () =>
+                        Promise.resolve({ items: [], total: 0, page: 1, limit: 20, totalPages: 1 }),
+                    recordTrade: (t: Record<string, unknown>) => Promise.resolve(t),
+                    resetSimulation: () =>
+                        Promise.resolve({ success: true, deletedTradesCount: 0 }),
+                },
             },
+            {
+                provide: MetricsService,
+                useValue: {
+                    getMetrics: () =>
+                        Promise.resolve({
+                            totalTradedVolumeUsdc: 0,
+                            totalCopiedTrades: 0,
+                            totalRejectedTrades: 0,
+                            activePositionsCount: 0,
+                            closedPositionsCount: 0,
+                            initialCapitalUsdc: 1000,
+                            totalInvestedUsdc: 0,
+                            currentPositionsValueUsdc: 0,
+                            unrealizedPnlUsdc: 0,
+                            realizedPnlUsdc: 0,
+                            dailyRealizedPnlUsdc: 0,
+                            peakRealizedPnlUsdc: 0,
+                            totalSettledPayoutUsdc: 0,
+                            availableCashUsdc: 1000,
+                            totalPortfolioValueUsdc: 1000,
+                            activeTargetsCount: 1,
+                        }),
+                    getPerformanceHistory: () => Promise.resolve([]),
+                    getPerformanceHistoryDownsampled: () => Promise.resolve([]),
+                    getPerformanceDashboard: () =>
+                        Promise.resolve({
+                            period: "ALL",
+                            targetAddress: "ALL",
+                            timeRange: { min: 0, max: 0 },
+                            totalRawPoints: 0,
+                            series: [],
+                            markers: [],
+                            rejectionSummary: {
+                                totalRejected: 0,
+                                missedGainsUsdc: 0,
+                                avoidedLossesUsdc: 0,
+                                netImpactUsdc: 0,
+                                byCategory: [],
+                            },
+                            byTarget: [],
+                        }),
+                    getPeriodSummary: () =>
+                        Promise.resolve({
+                            items: [],
+                            total: 0,
+                            page: 1,
+                            limit: 20,
+                            totalPages: 1,
+                            totals: {
+                                count: 0,
+                                wins: 0,
+                                losses: 0,
+                                cancelled: 0,
+                                totalInvestedUsdc: 0,
+                                totalPayoutUsdc: 0,
+                                totalPnlUsdc: 0,
+                                winRatePercent: 0,
+                                roiPercent: 0,
+                            },
+                            bestPeriod: null,
+                            worstPeriod: null,
+                            avgNetPnlPerPeriod: 0,
+                        }),
+                },
+            },
+            {
+                provide: BotConfigService,
+                useValue: {
+                    getConfig: () => Promise.resolve({ dryRun: currentDryRun }),
+                    updateConfig: (dto: { dryRun?: boolean }) => {
+                        if (dto.dryRun !== undefined) currentDryRun = dto.dryRun;
+                        return Promise.resolve({ dryRun: currentDryRun, ...dto });
+                    },
+                    adjustVirtualWallet: () =>
+                        Promise.resolve({
+                            success: true,
+                            simulatedBalanceUsdc: 1000,
+                            availableCashUsdc: 1000,
+                        }),
+                    recordHeartbeat: () => Promise.resolve(),
+                    recordShutdown: () => Promise.resolve(),
+                },
+            },
+            {
+                provide: WhaleTradesService,
+                useValue: {
+                    recordWhaleTrade: (dto: Record<string, unknown>) => Promise.resolve(dto),
+                    findUnresolvedMarkets: () => Promise.resolve([]),
+                    syncResolutions: () => Promise.resolve({ updatedCount: 0 }),
+                },
+            },
+            { provide: APP_GUARD, useClass: AuthGuard },
         ],
     })
     class TestSecurityAppModule {}
@@ -821,12 +1512,83 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
         };
         assertEquals(pubJson.data.algorithm, "EdDSA");
 
-        // 4. Route protégée sans identifiants -> 401 via Fastify HttpAdapterHost
-        const unauthRes = await fetch(`${baseUrl}/targets`);
-        assertEquals(unauthRes.status, 401);
-        await unauthRes.text();
+        // 4. Visiteur non connecté (@Public() lecture seule -> 200 sans secrets)
+        for (const publicPath of [
+            "/targets",
+            "/targets/507f1f77bcf86cd799439011",
+            "/positions",
+            "/positions/closed-summary",
+            "/positions/closed",
+            "/positions/507f1f77bcf86cd799439011",
+            "/trades",
+            "/trades/exists",
+            "/metrics",
+            "/metrics/performance-history",
+            "/metrics/performance-dashboard",
+            "/metrics/period-summary",
+            "/config",
+            "/auth/setup/status",
+            "/auth/session",
+        ]) {
+            const res = await fetch(`${baseUrl}${publicPath}`);
+            assertEquals(res.status, 200, `Expected 200 on public GET ${publicPath}`);
+            const text = await res.text();
+            assertEquals(
+                text.includes("discord.com/api/webhooks"),
+                false,
+                `Public GET ${publicPath} must not leak webhooks`
+            );
+        }
 
-        // 5. Setup initial admin + Login valide -> 200 + Set-Cookie HttpOnly + JWT vérifiable par la seule clé publique
+        // Visiteur non connecté avec cookie expiré -> toujours 200 sur @Public()
+        const edPair = await importJwtKeyPair(
+            ED25519_KEYS.privateKeyPem,
+            ED25519_KEYS.publicKeyPem
+        );
+        const { token: staleToken } = await signDashboardJwt(
+            edPair,
+            60,
+            { sub: "stale", username: "stale", userRole: "ADMIN", sid: "stale_sid" },
+            Math.floor(Date.now() / 1000) - 3600
+        );
+        const stalePublicRes = await fetch(`${baseUrl}/targets`, {
+            headers: { Cookie: `${AUTH_COOKIE_NAME}=${encodeURIComponent(staleToken)}` },
+        });
+        assertEquals(stalePublicRes.status, 200);
+        await stalePublicRes.text();
+
+        // Visiteur non connecté -> 401 sur mutations, /users, /system-config, /logs, /account
+        for (const [method, path, body] of [
+            [
+                "POST",
+                "/targets",
+                { address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e", alias: "W1" },
+            ],
+            ["PATCH", "/targets/507f1f77bcf86cd799439011", { enabled: false }],
+            ["DELETE", "/targets/507f1f77bcf86cd799439011"],
+            ["POST", "/positions/sync-request"],
+            ["POST", "/positions/settle"],
+            ["GET", "/positions/unredeemed"],
+            ["POST", "/trades/reset-simulation"],
+            ["PUT", "/config", { fixedTradeAmountUsdc: 20 }],
+            ["POST", "/config/wallet/deposit", { amountUsdc: 50 }],
+            ["GET", "/whale-trades/unresolved-markets"],
+            ["GET", "/logs"],
+            ["DELETE", "/logs/prune"],
+            ["GET", "/users"],
+            ["GET", "/system-config"],
+            ["GET", "/account/me"],
+        ] as Array<[string, string, Record<string, unknown>?]>) {
+            const res = await fetch(`${baseUrl}${path}`, {
+                method,
+                headers: body ? { "Content-Type": "application/json" } : {},
+                ...(body ? { body: JSON.stringify(body) } : {}),
+            });
+            assertEquals(res.status, 401, `Expected 401 for anon ${method} ${path}`);
+            await res.text();
+        }
+
+        // 5. Setup initial ADMIN + création OPERATOR et VIEWER
         const setupRes = await fetch(`${baseUrl}/auth/setup`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -867,28 +1629,201 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthGuard asymétrique, public-key
         );
         assertEquals(verifiedPayload?.role, "dashboard");
 
-        const cookiePair = setCookie.split(";")[0] || "";
+        const adminCookie = setCookie.split(";")[0] || "";
 
-        // 6. Accès avec Cookie HttpOnly -> 200
-        const authedRes = await fetch(`${baseUrl}/targets`, {
-            headers: { Cookie: cookiePair },
+        const createOpRes = await fetch(`${baseUrl}/users`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({
+                username: "secoperator",
+                password: "Operator$Horse2026!",
+                role: "OPERATOR",
+            }),
         });
-        assertEquals(authedRes.status, 200);
-        await authedRes.text();
+        assertEquals(createOpRes.status === 200 || createOpRes.status === 201, true);
+        await createOpRes.text();
 
-        // 7. ID invalide avec Cookie -> 400 Bad Request via ParseObjectIdPipe
+        const createViewerRes = await fetch(`${baseUrl}/users`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({
+                username: "secviewer",
+                password: "Viewer$Horse2026!",
+                role: "VIEWER",
+            }),
+        });
+        assertEquals(createViewerRes.status === 200 || createViewerRes.status === 201, true);
+        await createViewerRes.text();
+
+        const loginUser = async (username: string, password: string): Promise<string> => {
+            const res = await fetch(`${baseUrl}/auth/login`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username, password }),
+            });
+            assertEquals(res.status, 200);
+            const data = (await res.json()) as { data: { accessToken: string } };
+            return `Bearer ${data.data.accessToken}`;
+        };
+        const operatorAuth = await loginUser("secoperator", "Operator$Horse2026!");
+        const viewerAuth = await loginUser("secviewer", "Viewer$Horse2026!");
+
+        // 6. VIEWER : autorisé sur /account/me, bloqué 403 sur mutations/logs/users/system-config
+        const viewerMeRes = await fetch(`${baseUrl}/account/me`, {
+            headers: { Authorization: viewerAuth },
+        });
+        assertEquals(viewerMeRes.status, 200);
+        await viewerMeRes.text();
+
+        for (const [method, path, body] of [
+            [
+                "POST",
+                "/targets",
+                { address: "0x4bfb41d5b3570defd03c39a9a4d8de6bd8b8982e", alias: "W1" },
+            ],
+            ["PATCH", "/targets/507f1f77bcf86cd799439011", { enabled: false }],
+            ["PUT", "/config", { fixedTradeAmountUsdc: 20 }],
+            ["POST", "/config/wallet/deposit", { amountUsdc: 50 }],
+            ["POST", "/positions/sync-request"],
+            ["POST", "/trades/reset-simulation"],
+            ["GET", "/logs"],
+            ["GET", "/users"],
+            ["GET", "/system-config"],
+        ] as Array<[string, string, Record<string, unknown>?]>) {
+            const res = await fetch(`${baseUrl}${path}`, {
+                method,
+                headers: {
+                    Authorization: viewerAuth,
+                    ...(body ? { "Content-Type": "application/json" } : {}),
+                },
+                ...(body ? { body: JSON.stringify(body) } : {}),
+            });
+            assertEquals(res.status, 403, `Expected 403 for VIEWER ${method} ${path}`);
+            await res.text();
+        }
+
+        // 7. OPERATOR : autorisé sur mutations cibles/wallet/sync/logs, bloqué 403 sur /users, /system-config, dryRun toggle et /logs/prune
+        const opPatchTargetRes = await fetch(`${baseUrl}/targets/507f1f77bcf86cd799439011`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json", Authorization: operatorAuth },
+            body: JSON.stringify({ enabled: false }),
+        });
+        assertEquals(opPatchTargetRes.status, 200);
+        await opPatchTargetRes.text();
+
+        const opLogsRes = await fetch(`${baseUrl}/logs`, {
+            headers: { Authorization: operatorAuth },
+        });
+        assertEquals(opLogsRes.status, 200);
+        const opLogsJson = (await opLogsRes.json()) as {
+            data: { items: Array<{ source?: string }> };
+        };
+        assertEquals(
+            opLogsJson.data.items.some((entry) => entry.source === "AUTH"),
+            false
+        );
+
+        const opConfigOkRes = await fetch(`${baseUrl}/config`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Authorization: operatorAuth },
+            body: JSON.stringify({ fixedTradeAmountUsdc: 25 }),
+        });
+        assertEquals(opConfigOkRes.status, 200);
+        await opConfigOkRes.text();
+
+        const opDryRunForbidden = await fetch(`${baseUrl}/config`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Authorization: operatorAuth },
+            body: JSON.stringify({ dryRun: false }),
+        });
+        assertEquals(opDryRunForbidden.status, 403);
+        await opDryRunForbidden.text();
+
+        for (const [method, path] of [
+            ["GET", "/users"],
+            ["GET", "/system-config"],
+            ["DELETE", "/logs/prune"],
+        ] as const) {
+            const res = await fetch(`${baseUrl}${path}`, {
+                method,
+                headers: { Authorization: operatorAuth },
+            });
+            assertEquals(res.status, 403, `Expected 403 for OPERATOR ${method} ${path}`);
+            await res.text();
+        }
+
+        // 8. ADMIN : autorisé sur dryRun toggle, /users, /system-config, /logs/prune
+        const adminDryRunRes = await fetch(`${baseUrl}/config`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", Cookie: adminCookie },
+            body: JSON.stringify({ dryRun: false }),
+        });
+        assertEquals(adminDryRunRes.status, 200);
+        await adminDryRunRes.text();
+
+        const adminUsersRes = await fetch(`${baseUrl}/users`, {
+            headers: { Cookie: adminCookie },
+        });
+        assertEquals(adminUsersRes.status, 200);
+        await adminUsersRes.text();
+
+        const adminLogsRes = await fetch(`${baseUrl}/logs`, {
+            headers: { Cookie: adminCookie },
+        });
+        assertEquals(adminLogsRes.status, 200);
+        const adminLogsJson = (await adminLogsRes.json()) as {
+            data: { items: Array<{ source?: string }> };
+        };
+        assertEquals(
+            adminLogsJson.data.items.some((entry) => entry.source === "AUTH"),
+            true
+        );
+
+        const adminPruneRes = await fetch(`${baseUrl}/logs/prune`, {
+            method: "DELETE",
+            headers: { Cookie: adminCookie },
+        });
+        assertEquals(adminPruneRes.status, 200);
+        await adminPruneRes.text();
+
+        // 9. ID invalide avec Cookie -> 400 Bad Request via ParseObjectIdPipe
         const badIdRes = await fetch(`${baseUrl}/targets/not-an-objectid`, {
-            headers: { Cookie: cookiePair },
+            headers: { Cookie: adminCookie },
         });
         assertEquals(badIdRes.status, 400);
         await badIdRes.text();
 
-        // 8. Bot key autorisée sur GET /targets (200) mais interdite sur PATCH /targets/:id (403)
-        const botGetRes = await fetch(`${baseUrl}/targets`, {
-            headers: { "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey },
+        // 10. Bot key + HMAC-SHA256 sur routes bot vs interdit sur routes OPERATOR/ADMIN
+        const botTs = String(Date.now());
+        const botSig = signBotHmac(
+            TEST_AUTH_CONFIG.botInternalApiKey,
+            botTs,
+            "GET",
+            "/api/bot-runtime/targets"
+        );
+        const botRuntimeRes = await fetch(`${baseUrl}/bot-runtime/targets`, {
+            headers: {
+                "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                "x-bot-timestamp": botTs,
+                "x-bot-signature": botSig,
+            },
         });
-        assertEquals(botGetRes.status, 200);
-        await botGetRes.text();
+        assertEquals(botRuntimeRes.status, 200);
+        await botRuntimeRes.text();
+
+        const botBadHmacRes = await fetch(`${baseUrl}/bot-runtime/targets`, {
+            headers: {
+                "x-bot-api-key": TEST_AUTH_CONFIG.botInternalApiKey,
+                "x-bot-timestamp": botTs,
+                "x-bot-signature": "a".repeat(64),
+            },
+        });
+        assertEquals(botBadHmacRes.status, 401);
+        await botBadHmacRes.text();
+        assertEquals(
+            recordedSystemLogs.some((l) => l.source === "AUTH" && l.category === "BOT_AUTH_FAILED"),
+            true
+        );
 
         const botPatchRes = await fetch(`${baseUrl}/targets/507f1f77bcf86cd799439011`, {
             method: "PATCH",

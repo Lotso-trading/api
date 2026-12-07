@@ -23,6 +23,10 @@ export interface AuthenticatedPrincipal {
 }
 
 export interface RequestWithAuth {
+    method?: string;
+    url?: string;
+    originalUrl?: string;
+    ip?: string;
     headers: Record<string, string | string[] | undefined>;
     auth?: AuthenticatedPrincipal;
 }
@@ -43,58 +47,97 @@ export class AuthGuard implements CanActivate {
         @Inject(AuthService) private readonly authService: AuthService
     ) {}
 
+    private async tryResolvePrincipal(request: RequestWithAuth): Promise<{
+        principal: AuthenticatedPrincipal | null;
+        failureReason?: string;
+    }> {
+        const headers = request.headers ?? {};
+        const botKeyHeader = readSingleHeader(headers, "x-bot-api-key")?.trim();
+        const botTimestampHeader = readSingleHeader(headers, "x-bot-timestamp");
+        const botSignatureHeader = readSingleHeader(headers, "x-bot-signature");
+
+        if (
+            (botKeyHeader !== undefined && botKeyHeader.length > 0) ||
+            botTimestampHeader !== undefined ||
+            botSignatureHeader !== undefined
+        ) {
+            const isValidBot =
+                typeof this.authService.verifyBotRequest === "function"
+                    ? await this.authService.verifyBotRequest({
+                          apiKey: botKeyHeader,
+                          timestamp: botTimestampHeader,
+                          signature: botSignatureHeader,
+                          method: request.method,
+                          url: request.originalUrl ?? request.url,
+                          ipAddress: request.ip,
+                      })
+                    : await this.authService.verifyBotKey(botKeyHeader);
+
+            if (!isValidBot) {
+                return {
+                    principal: null,
+                    failureReason: "Clé API interne bot ou signature HMAC invalide",
+                };
+            }
+            return { principal: { role: "bot" } };
+        }
+
+        const authHeader = readSingleHeader(headers, "authorization");
+        const cookieHeader = readSingleHeader(headers, "cookie");
+        const token =
+            extractBearerToken(authHeader) ?? extractCookieValue(cookieHeader, AUTH_COOKIE_NAME);
+
+        if (!token) {
+            return { principal: null, failureReason: "Authentification requise" };
+        }
+
+        const payload = await this.authService.verifyDashboardToken(token);
+        if (!payload) {
+            return { principal: null, failureReason: "Session expirée ou jeton JWT invalide" };
+        }
+
+        const active = await this.authService.isSessionActive(payload.sid);
+        if (!active) {
+            return { principal: null, failureReason: "Session révoquée ou expirée" };
+        }
+
+        return {
+            principal: {
+                role: payload.userRole,
+                userRole: payload.userRole,
+                sub: payload.sub,
+                username: payload.username,
+                sid: payload.sid,
+                jti: payload.jti,
+            },
+        };
+    }
+
     async canActivate(context: ExecutionContext): Promise<boolean> {
         const handler = context.getHandler();
         const targetClass = context.getClass();
+        const request = context.switchToHttp().getRequest<RequestWithAuth>();
 
         const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
             handler,
             targetClass,
         ]);
         if (isPublic) {
+            try {
+                const resolved = await this.tryResolvePrincipal(request);
+                request.auth = resolved.principal ?? undefined;
+            } catch {
+                request.auth = undefined;
+            }
             return true;
         }
 
-        const request = context.switchToHttp().getRequest<RequestWithAuth>();
-        const botKeyHeader = readSingleHeader(request.headers ?? {}, "x-bot-api-key")?.trim();
-
-        let principal: AuthenticatedPrincipal | null = null;
-
-        if (botKeyHeader !== undefined && botKeyHeader.length > 0) {
-            const isValidBotKey = await this.authService.verifyBotKey(botKeyHeader);
-            if (!isValidBotKey) {
-                throw new UnauthorizedException("Clé API interne bot invalide");
-            }
-            principal = { role: "bot" };
-        } else {
-            const authHeader = readSingleHeader(request.headers ?? {}, "authorization");
-            const cookieHeader = readSingleHeader(request.headers ?? {}, "cookie");
-            const token =
-                extractBearerToken(authHeader) ??
-                extractCookieValue(cookieHeader, AUTH_COOKIE_NAME);
-
-            if (!token) {
-                throw new UnauthorizedException("Authentification requise");
-            }
-
-            const payload = await this.authService.verifyDashboardToken(token);
-            if (!payload) {
-                throw new UnauthorizedException("Session expirée ou jeton JWT invalide");
-            }
-            const active = await this.authService.isSessionActive(payload.sid);
-            if (!active) {
-                throw new UnauthorizedException("Session révoquée ou expirée");
-            }
-            principal = {
-                role: "dashboard",
-                userRole: payload.userRole,
-                sub: payload.sub,
-                username: payload.username,
-                sid: payload.sid,
-                jti: payload.jti,
-            };
+        const resolved = await this.tryResolvePrincipal(request);
+        if (!resolved.principal) {
+            throw new UnauthorizedException(resolved.failureReason ?? "Authentification requise");
         }
 
+        const principal = resolved.principal;
         request.auth = principal;
 
         const allowedRoles = this.reflector.getAllAndOverride<AuthRole[] | undefined>(
