@@ -5,8 +5,9 @@ import {
     type OpenPosition,
     type SyncRequestResponse,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Param, Post, Query } from "@nestjs/common";
+import { Body, Controller, Get, Param, Post, Query, Req } from "@nestjs/common";
 import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
+import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import {
@@ -15,6 +16,7 @@ import {
     type ClosedSummaryQuery,
     ClosedSummaryQuerySchema,
     ConditionIdParamSchema,
+    OptionalIsDryRunQuerySchema,
     type RedeemPositionBody,
     RedeemPositionBodySchema,
 } from "./dto/positions-query.schema.ts";
@@ -26,8 +28,13 @@ export class PositionsController {
 
     @Public()
     @Get()
-    async findAll(): Promise<OpenPosition[]> {
-        return await this.positionsService.findAll();
+    async findAll(
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() req?: RequestWithAuth
+    ): Promise<OpenPosition[]> {
+        const canOverride = req?.auth?.role === "bot" || req?.auth?.userRole === "ADMIN";
+        return await this.positionsService.findAll(canOverride ? isDryRun : undefined);
     }
 
     @Public()
@@ -72,8 +79,12 @@ export class PositionsController {
 
     @AllowedRoles("OPERATOR", "ADMIN", "bot")
     @Get("unredeemed")
-    async findUnredeemed(): Promise<OpenPosition[]> {
-        return await this.positionsService.findUnredeemedWinningPositions();
+    async findUnredeemed(
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
+    ): Promise<OpenPosition[]> {
+        return await this.positionsService.findUnredeemedWinningPositions(isDryRun);
     }
 
     @AllowedRoles("OPERATOR", "ADMIN")
@@ -92,18 +103,28 @@ export class PositionsController {
     @Post(":conditionId/close")
     async closePosition(
         @Param("conditionId", new ZodValidationPipe(ConditionIdParamSchema)) conditionId: string,
-        @Body(new ZodValidationPipe(ClosePositionInputSchema)) dto: ClosePositionInput
+        @Body(new ZodValidationPipe(ClosePositionInputSchema)) dto: ClosePositionInput,
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
     ): Promise<OpenPosition | null> {
-        return await this.positionsService.closePosition(conditionId, dto);
+        return await this.positionsService.closePosition(conditionId, dto, isDryRun);
     }
 
     @AllowedRoles("bot")
     @Post(":conditionId/redeem")
     async recordRedeem(
         @Param("conditionId", new ZodValidationPipe(ConditionIdParamSchema)) conditionId: string,
-        @Body(new ZodValidationPipe(RedeemPositionBodySchema)) body: RedeemPositionBody
+        @Body(new ZodValidationPipe(RedeemPositionBodySchema)) body: RedeemPositionBody,
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
     ): Promise<OpenPosition> {
-        return await this.positionsService.recordPositionRedeemed(conditionId, body.txHash);
+        return await this.positionsService.recordPositionRedeemed(
+            conditionId,
+            body.txHash,
+            isDryRun
+        );
     }
 
     @Public()

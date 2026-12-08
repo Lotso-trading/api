@@ -47,10 +47,6 @@ function readSingleHeader(
 }
 
 function resolveClientIp(req?: HttpRequestLike): string | undefined {
-    const forwarded = readSingleHeader(req?.headers, "x-forwarded-for");
-    if (forwarded?.trim()) {
-        return forwarded.split(",")[0]?.trim() || undefined;
-    }
     return req?.ip?.trim() || undefined;
 }
 

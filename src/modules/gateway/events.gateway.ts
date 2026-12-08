@@ -200,7 +200,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
             : (options as WsRpcHandlerOptions | undefined)?.allowedRoles;
         this.rpcHandlers.set(action, {
             handler,
-            ...(allowedRoles && allowedRoles.length > 0 ? { allowedRoles } : {}),
+            ...(allowedRoles !== undefined ? { allowedRoles } : {}),
         });
     }
 
@@ -636,10 +636,7 @@ export class EventsGateway implements OnModuleInit, OnModuleDestroy {
                                         }
                                     }
 
-                                    if (
-                                        registered.allowedRoles &&
-                                        registered.allowedRoles.length > 0
-                                    ) {
+                                    if (registered.allowedRoles !== undefined) {
                                         if (currentPrincipal.role === "guest") {
                                             throw new UnauthorizedException(
                                                 "Authentification requise"

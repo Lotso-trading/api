@@ -1835,6 +1835,20 @@ Deno.test("Intégration HTTP Fastify/NestJS - lecture seule publique, RBAC VIEWE
         });
         assertEquals(botPatchRes.status, 403);
         await botPatchRes.text();
+
+        // 11. AuthGuard sur routes @Public() : une mauvaise x-bot-api-key ne génère PAS de log BOT_AUTH_FAILED
+        const logCountBeforeSpoof = recordedSystemLogs.filter(
+            (l) => l.category === "BOT_AUTH_FAILED"
+        ).length;
+        const spoofedPublicRes = await fetch(`${baseUrl}/positions?isDryRun=true`, {
+            headers: { "x-bot-api-key": "spoofed-wrong-key" },
+        });
+        assertEquals(spoofedPublicRes.status, 200);
+        await spoofedPublicRes.text();
+        const logCountAfterSpoof = recordedSystemLogs.filter(
+            (l) => l.category === "BOT_AUTH_FAILED"
+        ).length;
+        assertEquals(logCountAfterSpoof, logCountBeforeSpoof);
     } finally {
         await app.close();
         for (const [key, val] of Object.entries(prevEnv)) {
@@ -1842,4 +1856,70 @@ Deno.test("Intégration HTTP Fastify/NestJS - lecture seule publique, RBAC VIEWE
             else Deno.env.delete(key);
         }
     }
+});
+
+Deno.test("PositionsController & MetricsController - restreignent ?isDryRun= à bot/ADMIN sur @Public() et transmettent sur endpoints bot/opérateur", async () => {
+    const findAllCalls: Array<boolean | undefined> = [];
+    const findUnredeemedCalls: Array<boolean | undefined> = [];
+    const closeCalls: Array<boolean | undefined> = [];
+    const redeemCalls: Array<boolean | undefined> = [];
+    const metricsCalls: Array<boolean | undefined> = [];
+
+    const posController = new PositionsController({
+        findAll: (isDryRun?: boolean) => {
+            findAllCalls.push(isDryRun);
+            return Promise.resolve([]);
+        },
+        findUnredeemedWinningPositions: (isDryRun?: boolean) => {
+            findUnredeemedCalls.push(isDryRun);
+            return Promise.resolve([]);
+        },
+        closePosition: (_cid: string, _dto: unknown, isDryRun?: boolean) => {
+            closeCalls.push(isDryRun);
+            return Promise.resolve(null);
+        },
+        recordPositionRedeemed: (_cid: string, _tx: string, isDryRun?: boolean) => {
+            redeemCalls.push(isDryRun);
+            return Promise.resolve({});
+        },
+    } as unknown as PositionsService);
+
+    const metricsController = new MetricsController({
+        getMetrics: (isDryRun?: boolean) => {
+            metricsCalls.push(isDryRun);
+            return Promise.resolve({});
+        },
+    } as unknown as MetricsService);
+
+    const guestReq = { headers: {} } as RequestWithAuth;
+    const viewerReq = {
+        headers: {},
+        auth: { role: "VIEWER", userRole: "VIEWER" },
+    } as RequestWithAuth;
+    const operatorReq = {
+        headers: {},
+        auth: { role: "OPERATOR", userRole: "OPERATOR" },
+    } as RequestWithAuth;
+    const adminReq = { headers: {}, auth: { role: "ADMIN", userRole: "ADMIN" } } as RequestWithAuth;
+    const botReq = { headers: {}, auth: { role: "bot" } } as RequestWithAuth;
+
+    await posController.findAll(true, guestReq);
+    await posController.findAll(true, viewerReq);
+    await posController.findAll(true, operatorReq);
+    await posController.findAll(true, adminReq);
+    await posController.findAll(true, botReq);
+    assertEquals(findAllCalls, [undefined, undefined, undefined, true, true]);
+
+    await metricsController.getMetrics(true, guestReq);
+    await metricsController.getMetrics(true, operatorReq);
+    await metricsController.getMetrics(true, adminReq);
+    await metricsController.getMetrics(false, botReq);
+    assertEquals(metricsCalls, [undefined, undefined, true, false]);
+
+    await posController.findUnredeemed(true, botReq);
+    await posController.closePosition("0xcond1", { closeReason: "RESOLVED_WIN" }, true, botReq);
+    await posController.recordRedeem("0xcond1", { txHash: "sim_tx_1" }, true, botReq);
+    assertEquals(findUnredeemedCalls, [true]);
+    assertEquals(closeCalls, [true]);
+    assertEquals(redeemCalls, [true]);
 });

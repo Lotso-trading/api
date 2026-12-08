@@ -1,8 +1,7 @@
 import "reflect-metadata";
-import { HttpAdapterHost, NestFactory } from "@nestjs/core";
+import { NestFactory } from "@nestjs/core";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
 import { AppModule } from "./app.module.ts";
-import { HttpExceptionFilter } from "./common/filters/http-exception.filter.ts";
 import { TransformInterceptor } from "./common/interceptors/transform.interceptor.ts";
 import { validateStartupSecurityConfig } from "./config/env.config.ts";
 import { SystemService } from "./modules/system/system.service.ts";
@@ -57,12 +56,18 @@ export async function bootstrap(): Promise<void> {
             callback(null, startupConfig.corsOrigins.has(origin));
         },
         methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
-        allowedHeaders: ["Content-Type", "Authorization", "X-Bot-Api-Key"],
+        allowedHeaders: [
+            "Content-Type",
+            "Authorization",
+            "X-Bot-Api-Key",
+            "X-Bot-Timestamp",
+            "X-Bot-Signature",
+            "X-Request-Id",
+        ],
         credentials: true,
     });
 
     app.setGlobalPrefix("api");
-    app.useGlobalFilters(new HttpExceptionFilter(app.get(HttpAdapterHost)));
     app.useGlobalInterceptors(new TransformInterceptor());
 
     const port = Number(Deno.env.get("API_PORT")) || 3000;

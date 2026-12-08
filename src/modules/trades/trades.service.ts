@@ -7,6 +7,7 @@ import { PolymarketMetadataService } from "../../common/services/polymarket-meta
 import { WEB_NOTIFICATIONS_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import {
     buildDryRunFilter,
+    matchesActiveExecutionMode,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
 import {
@@ -256,6 +257,7 @@ export class TradesService implements OnModuleInit {
 
         const saved = await created.save();
         const result = this.mapToExecutedTrade(saved.toObject());
+        const matchesActiveMode = matchesActiveExecutionMode(result.isDryRun, this.eventsGateway);
 
         // Si le trade a été rempli (FILLED), mettre à jour la position et les stats de la cible
         if (trade.status === "FILLED") {
@@ -274,18 +276,22 @@ export class TradesService implements OnModuleInit {
                 await this.positionsService.recordSell(trade);
             }
 
-            await this.targetModel.findOneAndUpdate(
-                { address: trade.targetAddress.toLowerCase() },
-                {
-                    $inc: {
-                        "stats.totalCopiedTrades": 1,
-                        "stats.totalCopiedVolumeUsdc": trade.costUsdc,
-                    },
-                }
-            );
+            if (matchesActiveMode) {
+                await this.targetModel.findOneAndUpdate(
+                    { address: trade.targetAddress.toLowerCase() },
+                    {
+                        $inc: {
+                            "stats.totalCopiedTrades": 1,
+                            "stats.totalCopiedVolumeUsdc": trade.costUsdc,
+                        },
+                    }
+                );
+            }
         }
 
-        this.eventsGateway.broadcast("trade:created", result);
+        if (matchesActiveMode) {
+            this.eventsGateway.broadcast("trade:created", result);
+        }
 
         const webNotif = this.resolveWebNotificationsService();
         if (webNotif && typeof webNotif.notifyTradeEvent === "function") {

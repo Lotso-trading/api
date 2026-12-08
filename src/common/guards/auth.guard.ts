@@ -47,7 +47,10 @@ export class AuthGuard implements CanActivate {
         @Inject(AuthService) private readonly authService: AuthService
     ) {}
 
-    private async tryResolvePrincipal(request: RequestWithAuth): Promise<{
+    private async tryResolvePrincipal(
+        request: RequestWithAuth,
+        options?: { skipBotAuditLog?: boolean }
+    ): Promise<{
         principal: AuthenticatedPrincipal | null;
         failureReason?: string;
     }> {
@@ -70,6 +73,7 @@ export class AuthGuard implements CanActivate {
                           method: request.method,
                           url: request.originalUrl ?? request.url,
                           ipAddress: request.ip,
+                          skipAuditLog: options?.skipBotAuditLog,
                       })
                     : await this.authService.verifyBotKey(botKeyHeader);
 
@@ -124,7 +128,7 @@ export class AuthGuard implements CanActivate {
         ]);
         if (isPublic) {
             try {
-                const resolved = await this.tryResolvePrincipal(request);
+                const resolved = await this.tryResolvePrincipal(request, { skipBotAuditLog: true });
                 request.auth = resolved.principal ?? undefined;
             } catch {
                 request.auth = undefined;

@@ -27,3 +27,21 @@ export function resolveEffectiveDryRun(eventsGateway?: EventsGateway | null): bo
 export function buildDryRunFilter(isDryRun: boolean): Record<string, unknown> {
     return isDryRun ? { isDryRun: { $ne: false } } : { isDryRun: false };
 }
+
+/**
+ * Normalise le mode d'un document / événement selon la sémantique `buildDryRunFilter`
+ * (`false` => LIVE strict, `true` ou absent => simulation / dry-run).
+ */
+export function isDryRunRecord(isDryRun?: boolean | null): boolean {
+    return isDryRun !== false;
+}
+
+/**
+ * Indique si un document / événement correspond au mode d'exécution globalement affiché.
+ */
+export function matchesActiveExecutionMode(
+    recordIsDryRun: boolean | null | undefined,
+    eventsGateway?: EventsGateway | null
+): boolean {
+    return isDryRunRecord(recordIsDryRun) === resolveEffectiveDryRun(eventsGateway);
+}

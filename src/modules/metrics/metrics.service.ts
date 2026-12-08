@@ -235,10 +235,13 @@ export class MetricsService {
         return metrics;
     }
 
-    async getMetrics(): Promise<GlobalMetrics> {
+    async getMetrics(isDryRunOverride?: boolean): Promise<GlobalMetrics> {
         const now = new Date();
         const startOfUtcDayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
-        const isDryRun = resolveEffectiveDryRun(this.eventsGateway);
+        const isDryRun =
+            isDryRunOverride !== undefined
+                ? isDryRunOverride
+                : resolveEffectiveDryRun(this.eventsGateway);
         const dryFilter = buildDryRunFilter(isDryRun);
 
         const [tradeAgg, positionAgg, closedAgg, activeTargetsCount, rejectedCount, configDoc] =

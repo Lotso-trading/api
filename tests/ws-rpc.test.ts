@@ -865,6 +865,38 @@ Deno.test("EventsGateway & DashboardWsService - RBAC WS (guest, VIEWER, OPERATOR
         assertEquals(revokedResp.ok, false);
         assertEquals(revokedResp.error?.code, "UNAUTHORIZED");
         assertEquals(await viewerConn.closePromise, 4001);
+        // 7. registerRpcHandler({ allowedRoles: [] }) échoue fermé (fail-closed)
+        let closedHandlerCalls = 0;
+        gateway.registerRpcHandler(
+            "internal:locked",
+            () => {
+                closedHandlerCalls++;
+                return { ok: true };
+            },
+            { allowedRoles: [] }
+        );
+        guestConn.socket.send(
+            JSON.stringify({
+                event: "ws:request",
+                requestId: "locked-guest",
+                action: "internal:locked",
+            })
+        );
+        const lockedGuestResp = await guestConn.waitForResponse("locked-guest");
+        assertEquals(lockedGuestResp.ok, false);
+        assertEquals(lockedGuestResp.error?.code, "UNAUTHORIZED");
+
+        adminConn.socket.send(
+            JSON.stringify({
+                event: "ws:request",
+                requestId: "locked-admin",
+                action: "internal:locked",
+            })
+        );
+        const lockedAdminResp = await adminConn.waitForResponse("locked-admin");
+        assertEquals(lockedAdminResp.ok, false);
+        assertEquals(lockedAdminResp.error?.code, "FORBIDDEN");
+        assertEquals(closedHandlerCalls, 0);
     } finally {
         guestConn.socket.close();
         expiredCookieGuestConn.socket.close();

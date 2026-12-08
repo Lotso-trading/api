@@ -60,4 +60,4 @@ SystemLogSchema.index({ createdAt: -1 });
 SystemLogSchema.index({ level: 1, createdAt: -1 });
 SystemLogSchema.index({ source: 1, createdAt: -1 });
 SystemLogSchema.index({ category: 1, createdAt: -1 });
-SystemLogSchema.index({ createdAtDate: 1 }, { expireAfterSeconds: 30 * 86400 });
+SystemLogSchema.index({ createdAtDate: 1 });

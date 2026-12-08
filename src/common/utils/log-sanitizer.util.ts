@@ -10,6 +10,7 @@ const TRUNCATED_STRING_SUFFIX = "...[TRUNCATED]";
 const SENSITIVE_KEY_REGEX =
     /(password|passphrase|secret|private[_-]?key|api[_-]?key|token|webhook|authorization|cookie|totp)/i;
 const DISCORD_WEBHOOK_URL_REGEX = /https:\/\/discord(?:app)?\.com\/api\/webhooks\/[^\s"']+/gi;
+const URL_CREDENTIALS_REGEX = /(https?:\/\/)([^:@\s]+):([^@\s]+)@/gi;
 const BEARER_TOKEN_REGEX = /\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const PEM_PRIVATE_KEY_REGEX =
     /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/g;
@@ -17,6 +18,7 @@ const PEM_PRIVATE_KEY_REGEX =
 function sanitizeString(value: string): string {
     const redacted = value
         .replace(DISCORD_WEBHOOK_URL_REGEX, "https://discord.com/api/webhooks/[REDACTED]")
+        .replace(URL_CREDENTIALS_REGEX, "$1[REDACTED]:[REDACTED]@")
         .replace(BEARER_TOKEN_REGEX, "$1 [REDACTED]")
         .replace(PEM_PRIVATE_KEY_REGEX, "[REDACTED_PRIVATE_KEY]");
 
@@ -35,9 +37,15 @@ function assignSanitizedEntries(
     ancestors: WeakSet<object>
 ): Record<string, unknown> {
     for (const [key, entryValue] of Object.entries(source)) {
-        target[key] = SENSITIVE_KEY_REGEX.test(key)
+        const sanitizedValue = SENSITIVE_KEY_REGEX.test(key)
             ? REDACTED_VALUE
             : sanitizeInternal(entryValue, depth + 1, ancestors);
+        Object.defineProperty(target, key, {
+            value: sanitizedValue,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        });
     }
     return target;
 }
@@ -53,6 +61,9 @@ function sanitizeError(
     };
     if (error.stack) {
         sanitized.stack = sanitizeString(error.stack);
+    }
+    if ("cause" in error && error.cause !== undefined) {
+        sanitized.cause = sanitizeInternal(error.cause, depth + 1, ancestors);
     }
 
     return assignSanitizedEntries(error, sanitized, depth, ancestors);

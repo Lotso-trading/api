@@ -717,6 +717,10 @@ export class SystemConfigService implements OnModuleInit {
         if (!existing) {
             await this.seedFromLegacyEnvIfEmpty();
         }
+        const previousRetentionDays = resolveIntField(
+            existing?.logRetentionDays,
+            DEFAULT_SYSTEM_CONFIG_VALUES.logRetentionDays
+        );
 
         const actorLabel = actor?.username?.trim() || actor?.userId?.trim() || undefined;
         if (actorLabel) {
@@ -727,12 +731,28 @@ export class SystemConfigService implements OnModuleInit {
             .findOneAndUpdate(
                 { key: "runtime" },
                 { $set: setFields },
-                { returnDocument: "after", upsert: true }
+                { returnDocument: "after", upsert: true, setDefaultsOnInsert: true }
             )
             .lean()
             .exec();
 
         this.eventsGateway?.sendToBots?.("system-config:updated", { updatedAt: Date.now() });
+
+        if (
+            dto.logRetentionDays !== undefined &&
+            dto.logRetentionDays < previousRetentionDays &&
+            typeof this.logsService?.pruneOlderThan === "function"
+        ) {
+            const nextDays = dto.logRetentionDays;
+            void Promise.resolve(this.logsService.pruneOlderThan(nextDays)).catch(
+                (err: unknown) => {
+                    console.warn(
+                        "[SystemConfigService] Purge rétention logs immédiate ignorée:",
+                        err instanceof Error ? err.message : String(err)
+                    );
+                }
+            );
+        }
 
         await this.safeRecordLog({
             level: "INFO",

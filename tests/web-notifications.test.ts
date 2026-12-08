@@ -1367,3 +1367,138 @@ Deno.test("Intégration NestJS DI - App modules complets avec WebNotificationsMo
         }
     }
 });
+
+Deno.test("PositionsService.triggerClosedNotifications & WebNotificationsService.evaluateDailySummaryAndThresholds - découplage et ré-évaluation concurrente", async () => {
+    let evalCalls = 0;
+    const mockPos = {
+        _id: "pos_decouple",
+        positionId: "pos_decouple",
+        conditionId: CONDITION_ID,
+        assetAddress: "123456",
+        marketSlug: "btc-100k",
+        marketQuestion: "BTC 100k?",
+        outcomeLabel: "Yes",
+        status: "OPEN",
+        totalShares: 10,
+        avgEntryPrice: 0.5,
+        totalInvestedUsdc: 5,
+        currentMarketPrice: 0.5,
+        currentMarketValueUsdc: 5,
+        unrealizedPnlUsdc: 0,
+        unrealizedPnlPercent: 0,
+        targetAddress: WHALE_ADDR,
+        isDryRun: false,
+        openedAt: Date.now() - 10_000,
+        updatedAt: Date.now(),
+    };
+    const mockPositionModel = {
+        findOne: () => Promise.resolve(mockPos),
+        findOneAndUpdate: (_f: unknown, update: { $set: Record<string, unknown> }) =>
+            Promise.resolve({
+                ...mockPos,
+                ...update.$set,
+                toObject: () => ({ ...mockPos, ...update.$set }),
+            }),
+    };
+    const mockTargetModel = {
+        findOne: () => ({ lean: () => ({ exec: () => Promise.resolve({ alias: "W1" }) }) }),
+        updateOne: () => Promise.resolve({ modifiedCount: 1 }),
+    };
+
+    const positionsService = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        { broadcast: () => {}, getConfiguredDryRun: () => false } as unknown as EventsGateway,
+        { sendClosedPositionAlert: () => Promise.resolve() } as unknown as DiscordNotifierService,
+        undefined,
+        {
+            notifyPositionClosed: () => Promise.reject(new Error("Web notif write failed")),
+            notifyPositionRedeemed: () => Promise.resolve(null),
+            evaluateDailySummaryAndThresholds: () => {
+                evalCalls++;
+                return Promise.resolve([]);
+            },
+        }
+    );
+
+    const origWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await positionsService.closePosition(CONDITION_ID, { closeReason: "RESOLVED_WIN" });
+        await new Promise((r) => setTimeout(r, 20));
+        assertEquals(evalCalls, 1);
+    } finally {
+        console.warn = origWarn;
+    }
+
+    // Coalescing sur appels concurrents evaluateDailySummaryAndThresholds
+    const notifModel = createInMemoryWebNotificationModel();
+    let summaryFetchCalls = 0;
+    let releaseFirstSummary: (() => void) | null = null;
+    const svc = new WebNotificationsService(
+        notifModel as unknown as Model<WebNotificationDocument>,
+        undefined,
+        undefined,
+        {
+            getClosedSummary: () => {
+                summaryFetchCalls++;
+                if (summaryFetchCalls === 1) {
+                    return new Promise((resolve) => {
+                        releaseFirstSummary = () =>
+                            resolve({
+                                count: 1,
+                                totalInvested: 10,
+                                totalPayout: 20,
+                                totalGains: 10,
+                                totalLosses: 0,
+                                netPnl: 10,
+                                totalShares: 20,
+                                avgEntryPrice: 0.5,
+                                winCount: 1,
+                                lossCount: 0,
+                                cancelledCount: 0,
+                                winRate: 100,
+                                roiPercent: 100,
+                            });
+                    });
+                }
+                return Promise.resolve({
+                    count: 2,
+                    totalInvested: 20,
+                    totalPayout: 45,
+                    totalGains: 25,
+                    totalLosses: 0,
+                    netPnl: 25,
+                    totalShares: 45,
+                    avgEntryPrice: 0.44,
+                    winCount: 2,
+                    lossCount: 0,
+                    cancelledCount: 0,
+                    winRate: 100,
+                    roiPercent: 125,
+                });
+            },
+        } as unknown as Pick<PositionsService, "getClosedSummary">
+    );
+
+    const fixedNow = Date.UTC(2026, 11, 8, 22, 0, 0);
+    const p1 = svc.evaluateDailySummaryAndThresholds(fixedNow, {
+        dailySummaryEnabled: false,
+        dailyGainAlertUsdc: 20,
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    // Appel concurrent pendant isEvaluatingDaily === true
+    const p2 = svc.evaluateDailySummaryAndThresholds(fixedNow, {
+        dailySummaryEnabled: false,
+        dailyGainAlertUsdc: 20,
+    });
+    assertEquals(await p2, []);
+    (releaseFirstSummary as (() => void) | null)?.();
+    await p1;
+    await new Promise((r) => setTimeout(r, 25));
+
+    // La ré-évaluation différée a bien tourné (netPnl=25 >= seuil 20) et créé l'alerte
+    assertEquals(summaryFetchCalls, 2);
+    assertEquals(notifModel.docs.length, 1);
+    assertEquals(notifModel.docs[0]?.category, "DAILY_THRESHOLD");
+});

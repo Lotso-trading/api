@@ -40,10 +40,7 @@ function writeCookieHeader(res: HttpResponseCookieWriter, value: string): void {
 
 function isHttpsRequest(req?: HttpRequestInfo): boolean {
     if (!req) return false;
-    if (req.secure || req.protocol === "https") return true;
-    const forwardedProto = req.headers?.["x-forwarded-proto"];
-    const rawProto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
-    return typeof rawProto === "string" && rawProto.split(",")[0]?.trim().toLowerCase() === "https";
+    return Boolean(req.secure || req.protocol?.trim().toLowerCase() === "https");
 }
 
 function resolveClientKey(req?: HttpRequestInfo): string {

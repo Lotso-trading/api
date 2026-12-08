@@ -1,6 +1,6 @@
 import "reflect-metadata";
 import { assertEquals, assertMatch, assertRejects } from "jsr:@std/assert";
-import { type TargetTrader, TargetTraderSchema } from "@lotso-trading/shared";
+import { type ExecutedTrade, type TargetTrader, TargetTraderSchema } from "@lotso-trading/shared";
 import {
     ForbiddenException,
     Global,
@@ -26,7 +26,10 @@ import { resolveEffectiveDryRun } from "../src/common/utils/execution-mode.util.
 import { generateAsymmetricKeyPairPem } from "../src/common/utils/jwt.util.ts";
 import { type ConfigDocument, ConfigModel } from "../src/database/schemas/config.schema.ts";
 import { type PositionDocument, PositionModel } from "../src/database/schemas/position.schema.ts";
-import { SystemConfigModel } from "../src/database/schemas/system-config.schema.ts";
+import {
+    type SystemConfigDocument,
+    SystemConfigModel,
+} from "../src/database/schemas/system-config.schema.ts";
 import { SystemLogModel } from "../src/database/schemas/system-log.schema.ts";
 import {
     type TargetDocument,
@@ -46,11 +49,14 @@ import { EventsModule } from "../src/modules/gateway/events.module.ts";
 import { LogsModule } from "../src/modules/logs/logs.module.ts";
 import type { CreateSystemLogInput, LogsService } from "../src/modules/logs/logs.service.ts";
 import { MetricsService } from "../src/modules/metrics/metrics.service.ts";
+import type { DiscordNotifierService } from "../src/modules/notifications/discord-notifier.service.ts";
+import { PositionsService } from "../src/modules/positions/positions.service.ts";
 import { SystemConfigController } from "../src/modules/system-config/system-config.controller.ts";
 import { SystemConfigModule } from "../src/modules/system-config/system-config.module.ts";
-import type { SystemConfigService } from "../src/modules/system-config/system-config.service.ts";
+import { SystemConfigService } from "../src/modules/system-config/system-config.service.ts";
 import { TargetsModule } from "../src/modules/targets/targets.module.ts";
 import { TargetsService } from "../src/modules/targets/targets.service.ts";
+import { TradesService } from "../src/modules/trades/trades.service.ts";
 
 const SAMPLE_HEX_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const OTHER_HEX_KEY = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -893,4 +899,274 @@ Deno.test("SystemConfigController - GET /api/bot-runtime/targets (@AllowedRoles(
             }
         }
     );
+});
+
+Deno.test("Isolation baleine simulationMode=true sous mode global LIVE - PositionsService, TradesService & MetricsService", async () => {
+    const gateway = new EventsGateway();
+    gateway.setConfiguredDryRun(false); // Global LIVE!
+
+    const broadcasts: Array<{ evt: string; payload: unknown }> = [];
+    const botDirectEvents: Array<{ evt: string; payload: unknown }> = [];
+    gateway.onBroadcast((evt, payload) => broadcasts.push({ evt, payload }));
+    gateway.sendToBots = (evt: string, payload: unknown) => {
+        botDirectEvents.push({ evt, payload });
+        return true;
+    };
+
+    const capturedQueries: Array<Record<string, unknown>> = [];
+    let targetStatsUpdates = 0;
+
+    const simPosDoc = {
+        _id: "pos_sim_1",
+        positionId: "pos_sim_1",
+        conditionId: "0xsim_cond_1",
+        assetAddress: "123456",
+        marketSlug: "sim-slug",
+        marketQuestion: "Sim market?",
+        outcomeLabel: "Yes",
+        status: "OPEN",
+        totalShares: 20,
+        avgEntryPrice: 0.5,
+        totalInvestedUsdc: 10,
+        currentMarketPrice: 0.5,
+        currentMarketValueUsdc: 10,
+        unrealizedPnlUsdc: 0,
+        unrealizedPnlPercent: 0,
+        targetAddress: WHALE_ADDR_1,
+        isDryRun: true,
+        openedAt: 1_765_000_000_000,
+        updatedAt: 1_765_000_000_000,
+        save: () => Promise.resolve({ toObject: () => ({ ...simPosDoc }) }),
+        toObject: () => ({ ...simPosDoc }),
+    };
+
+    class MockPositionModel {
+        private readonly doc: Record<string, unknown>;
+        constructor(data: Record<string, unknown>) {
+            this.doc = { _id: "pos_sim_created", ...data };
+        }
+        save() {
+            return Promise.resolve({ toObject: () => ({ ...this.doc }) });
+        }
+        static find(filter: Record<string, unknown>) {
+            capturedQueries.push(filter);
+            return {
+                sort: () => ({
+                    lean: () => ({ exec: () => Promise.resolve([simPosDoc]) }),
+                }),
+            };
+        }
+        static findOne(filter: Record<string, unknown>) {
+            capturedQueries.push(filter);
+            return Promise.resolve(filter.isDryRun === false ? null : simPosDoc);
+        }
+        static findOneAndUpdate(
+            filter: Record<string, unknown>,
+            update: { $set: Record<string, unknown> }
+        ) {
+            capturedQueries.push(filter);
+            const merged = { ...simPosDoc, ...update.$set };
+            return {
+                lean: () => ({ exec: () => Promise.resolve(merged) }),
+                toObject: () => merged,
+            };
+        }
+        static aggregate(pipeline: Array<{ $match: Record<string, unknown> }>) {
+            capturedQueries.push(pipeline[0]?.$match ?? {});
+            return Promise.resolve([]);
+        }
+    }
+
+    class MockTradeModel {
+        private readonly doc: Record<string, unknown>;
+        constructor(data: Record<string, unknown>) {
+            this.doc = { _id: "trade_sim_1", ...data };
+        }
+        save() {
+            return Promise.resolve({ toObject: () => ({ ...this.doc }) });
+        }
+        static findOne() {
+            return { lean: () => ({ exec: () => Promise.resolve(null) }) };
+        }
+        static aggregate(pipeline: Array<{ $match: Record<string, unknown> }>) {
+            capturedQueries.push(pipeline[0]?.$match ?? {});
+            return Promise.resolve([]);
+        }
+        static countDocuments(filter: Record<string, unknown>) {
+            capturedQueries.push(filter);
+            return { exec: () => Promise.resolve(0) };
+        }
+    }
+
+    const mockTargetModel = {
+        findOne: () => ({ lean: () => ({ exec: () => Promise.resolve(null) }) }),
+        findOneAndUpdate: () => {
+            targetStatsUpdates++;
+            return Promise.resolve({});
+        },
+        updateOne: () => {
+            targetStatsUpdates++;
+            return Promise.resolve({ modifiedCount: 1 });
+        },
+        countDocuments: () => ({ exec: () => Promise.resolve(1) }),
+    };
+
+    const positionsService = new PositionsService(
+        MockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        gateway,
+        { sendClosedPositionAlert: () => Promise.resolve() } as unknown as DiscordNotifierService
+    );
+
+    const tradesService = new TradesService(
+        MockTradeModel as unknown as Model<TradeDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        positionsService,
+        gateway
+    );
+
+    // 1. Enregistrement d'un trade simulé (isDryRun: true) sous mode global LIVE (false)
+    const simTrade: ExecutedTrade = {
+        id: "tr_sim_under_live",
+        detectedTradeId: "det_sim_under_live",
+        targetAddress: WHALE_ADDR_1,
+        conditionId: "0xsim_cond_1",
+        assetAddress: "123456",
+        marketSlug: "sim-slug",
+        marketQuestion: "Sim market?",
+        outcomeLabel: "Yes",
+        side: "BUY",
+        targetPrice: 0.5,
+        executedPrice: 0.5,
+        slippagePercent: 0,
+        shares: 20,
+        costUsdc: 10,
+        status: "FILLED",
+        isDryRun: true,
+        executedAt: 1_765_000_000_000,
+    };
+    await tradesService.recordTrade(simTrade);
+    assertEquals(targetStatsUpdates, 0);
+    assertEquals(
+        broadcasts.some((b) => b.evt === "trade:created" || b.evt === "position:updated"),
+        false
+    );
+
+    // 2. Clôture position simulée sous global LIVE -> envoyé uniquement aux bots, stats cible intactes
+    const closedSim = await positionsService.closePosition(
+        "0xsim_cond_1",
+        { closeReason: "RESOLVED_WIN", settledPayoutUsdc: 20 },
+        true
+    );
+    assertEquals(closedSim?.status, "CLOSED");
+    assertEquals(targetStatsUpdates, 0);
+    assertEquals(
+        broadcasts.some((b) => b.evt === "position:closed"),
+        false
+    );
+    assertEquals(
+        botDirectEvents.some((e) => e.evt === "position:closed"),
+        true
+    );
+
+    // 3. Redeem position simulée sous global LIVE -> aucun broadcast dashboard LIVE
+    const redeemedSim = await positionsService.recordPositionRedeemed(
+        "0xsim_cond_1",
+        "sim_tx_isolated_1",
+        true
+    );
+    assertEquals(redeemedSim.settleTxHash, "sim_tx_isolated_1");
+    assertEquals(
+        broadcasts.some((b) => b.evt === "position:redeemed"),
+        false
+    );
+
+    // 4. findAll(true) et MetricsService.getMetrics(true) appliquent bien le filtre simulation sous global LIVE
+    await positionsService.findAll(true);
+    assertEquals(
+        capturedQueries.some((q) => JSON.stringify(q.isDryRun) === JSON.stringify({ $ne: false })),
+        true
+    );
+
+    const metricsService = new MetricsService(
+        MockTradeModel as unknown as Model<TradeDocument>,
+        MockPositionModel as unknown as Model<PositionDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        {
+            findOne: () => ({
+                lean: () => ({
+                    exec: () => Promise.resolve({ dryRun: false, simulatedBalanceUsdc: 777 }),
+                }),
+            }),
+            updateOne: () => ({ exec: () => Promise.resolve({ modifiedCount: 1 }) }),
+        } as unknown as Model<ConfigDocument>,
+        gateway
+    );
+    const simMetrics = await metricsService.getMetrics(true);
+    assertEquals(simMetrics.initialCapitalUsdc, 777);
+});
+
+Deno.test("BotConfigService.getConfig & SystemConfigService.updateSystemConfig - défaut dryRun=true à la création et purge immédiate sur réduction logRetentionDays", async () => {
+    let createdDocDryRun: unknown;
+    class MissingConfigModel {
+        private readonly data: Record<string, unknown>;
+        constructor(data: Record<string, unknown>) {
+            createdDocDryRun = data.dryRun;
+            this.data = data;
+        }
+        save() {
+            return Promise.resolve({ toObject: () => ({ ...this.data }) });
+        }
+        static findOne() {
+            return { lean: () => ({ exec: () => Promise.resolve(null) }) };
+        }
+    }
+
+    const gateway = new EventsGateway();
+    gateway.setBotDryRun(false); // Même si bot est LIVE, la création initiale d'un doc manquant DOIT seed dryRun=true
+    const configService = new BotConfigService(
+        MissingConfigModel as unknown as Model<ConfigDocument>,
+        gateway,
+        {} as unknown as MetricsService
+    );
+    const initialCfg = await configService.getConfig();
+    assertEquals(createdDocDryRun, true);
+    assertEquals(initialCfg.dryRun, true);
+
+    const prunedDays: number[] = [];
+    let capturedFindOneAndUpdateOpts: Record<string, unknown> | undefined;
+    const storedSysDoc: Record<string, unknown> = {
+        key: "runtime",
+        logRetentionDays: 30,
+        requireTwoFactorForAdmins: false,
+    };
+    const mockSysModel = {
+        findOne: () => ({ lean: () => ({ exec: () => Promise.resolve({ ...storedSysDoc }) }) }),
+        findOneAndUpdate: (
+            _q: unknown,
+            update: { $set?: Record<string, unknown> },
+            opts?: Record<string, unknown>
+        ) => {
+            capturedFindOneAndUpdateOpts = opts;
+            Object.assign(storedSysDoc, update.$set ?? {});
+            return { lean: () => ({ exec: () => Promise.resolve({ ...storedSysDoc }) }) };
+        },
+    };
+    const sysService = new SystemConfigService(
+        mockSysModel as unknown as Model<SystemConfigDocument>,
+        undefined,
+        undefined,
+        {
+            record: () => Promise.resolve({}),
+            pruneOlderThan: (days: number) => {
+                prunedDays.push(days);
+                return Promise.resolve({ deletedCount: 2 });
+            },
+        } as unknown as LogsService
+    );
+
+    await sysService.updateSystemConfig({ logRetentionDays: 5 });
+    await new Promise((r) => setTimeout(r, 15));
+    assertEquals(capturedFindOneAndUpdateOpts?.setDefaultsOnInsert, true);
+    assertEquals(prunedDays, [5]);
 });

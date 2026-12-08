@@ -6,9 +6,18 @@ import type {
     SystemLogStats24h,
     SystemLogsQuery,
 } from "@lotso-trading/shared";
-import { BadRequestException, Inject, Injectable, Optional } from "@nestjs/common";
+import {
+    BadRequestException,
+    Inject,
+    Injectable,
+    type OnModuleDestroy,
+    type OnModuleInit,
+    Optional,
+} from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import { SYSTEM_CONFIG_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import { sanitizeLogPayload } from "../../common/utils/log-sanitizer.util.ts";
 import {
     buildPaginatedResponse,
@@ -21,9 +30,12 @@ import {
     SystemLogModel,
 } from "../../database/schemas/system-log.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
+import type { SystemConfigService } from "../system-config/system-config.service.ts";
 
 const MAX_LOG_TEXT_LENGTH = 4000;
 const TRUNCATED_SUFFIX = "...[TRUNCATED]";
+const DEFAULT_LOG_RETENTION_DAYS = 30;
+const RETENTION_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 export interface CreateSystemLogInput {
     level: SystemLogLevel;
@@ -81,15 +93,138 @@ function extractPlainObject(doc: unknown): Record<string, unknown> {
     return (doc ?? {}) as Record<string, unknown>;
 }
 
+function unrefIntervalTimer(timer: ReturnType<typeof setInterval>): void {
+    if (typeof timer === "number" && typeof Deno?.unrefTimer === "function") {
+        Deno.unrefTimer(timer);
+        return;
+    }
+    if (timer && typeof (timer as { unref?: () => void }).unref === "function") {
+        (timer as { unref: () => void }).unref();
+    }
+}
+
 @Injectable()
-export class LogsService {
+export class LogsService implements OnModuleInit, OnModuleDestroy {
+    private retentionTimer: ReturnType<typeof setInterval> | null = null;
+
     constructor(
         @InjectModel(SystemLogModel.name)
         private readonly systemLogModel: Model<SystemLogDocument>,
         @Optional()
         @Inject(EventsGateway)
-        private readonly eventsGateway?: EventsGateway
+        private readonly eventsGateway?: EventsGateway,
+        @Optional()
+        @Inject(ModuleRef)
+        private readonly moduleRef?: ModuleRef,
+        @Optional()
+        @Inject("LOGS_SYSTEM_CONFIG_OVERRIDE")
+        private systemConfigService?: Pick<SystemConfigService, "getPublicConfig">
     ) {}
+
+    private resolveSystemConfigService(): Pick<SystemConfigService, "getPublicConfig"> | undefined {
+        if (!this.systemConfigService && this.moduleRef) {
+            try {
+                this.systemConfigService = this.moduleRef.get<
+                    Pick<SystemConfigService, "getPublicConfig">
+                >(SYSTEM_CONFIG_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // SystemConfigModule non monté dans ce contexte
+            }
+        }
+        return this.systemConfigService;
+    }
+
+    async onModuleInit(): Promise<void> {
+        await this.dropLegacyTtlIndex();
+        if (this.retentionTimer === null) {
+            this.retentionTimer = setInterval(() => {
+                void this.runScheduledRetentionPrune().catch((err: unknown) => {
+                    console.warn(
+                        "[LogsService] Échec de la purge périodique des logs:",
+                        err instanceof Error ? err.message : String(err)
+                    );
+                });
+            }, RETENTION_CHECK_INTERVAL_MS);
+            unrefIntervalTimer(this.retentionTimer);
+        }
+    }
+
+    onModuleDestroy(): void {
+        if (this.retentionTimer !== null) {
+            clearInterval(this.retentionTimer);
+            this.retentionTimer = null;
+        }
+    }
+
+    async dropLegacyTtlIndex(): Promise<boolean> {
+        const collection = (
+            this.systemLogModel as unknown as {
+                collection?: {
+                    indexes?: () => Promise<
+                        Array<{
+                            name?: string;
+                            key?: Record<string, unknown>;
+                            expireAfterSeconds?: unknown;
+                        }>
+                    >;
+                    dropIndex?: (name: string) => Promise<unknown>;
+                };
+            }
+        )?.collection;
+
+        if (
+            !collection ||
+            typeof collection.indexes !== "function" ||
+            typeof collection.dropIndex !== "function"
+        ) {
+            return false;
+        }
+
+        try {
+            const indexes = await collection.indexes();
+            if (!Array.isArray(indexes)) return false;
+            let dropped = false;
+            for (const idx of indexes) {
+                const isLegacyTtl =
+                    idx.expireAfterSeconds !== undefined &&
+                    (idx.name === "createdAtDate_1" || idx.key?.createdAtDate === 1);
+                if (isLegacyTtl && typeof idx.name === "string" && idx.name.length > 0) {
+                    await collection.dropIndex(idx.name);
+                    dropped = true;
+                }
+            }
+            return dropped;
+        } catch (err: unknown) {
+            console.warn(
+                "[LogsService] Suppression de l'index TTL legacy createdAtDate_1 ignorée:",
+                err instanceof Error ? err.message : String(err)
+            );
+            return false;
+        }
+    }
+
+    async runScheduledRetentionPrune(): Promise<{ deletedCount: number }> {
+        if (typeof this.systemLogModel?.deleteMany !== "function") {
+            return { deletedCount: 0 };
+        }
+        let retentionDays = DEFAULT_LOG_RETENTION_DAYS;
+        const sysCfgService = this.resolveSystemConfigService();
+        if (sysCfgService && typeof sysCfgService.getPublicConfig === "function") {
+            try {
+                const publicCfg = await sysCfgService.getPublicConfig();
+                if (
+                    typeof publicCfg?.logRetentionDays === "number" &&
+                    Number.isFinite(publicCfg.logRetentionDays) &&
+                    publicCfg.logRetentionDays >= 1
+                ) {
+                    retentionDays = Math.min(365, Math.floor(publicCfg.logRetentionDays));
+                }
+            } catch {
+                // Conserve la rétention par défaut (30 jours) en cas d'erreur transitoire
+            }
+        }
+        return await this.pruneOlderThan(retentionDays);
+    }
 
     private emitLogCreated(entry: SystemLogEntry): void {
         this.eventsGateway?.sendToUsers?.("log:created", entry, (principal) => {

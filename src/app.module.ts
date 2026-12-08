@@ -1,5 +1,6 @@
 import { Module } from "@nestjs/common";
-import { APP_GUARD } from "@nestjs/core";
+import { APP_FILTER, APP_GUARD } from "@nestjs/core";
+import { HttpExceptionFilter } from "./common/filters/http-exception.filter.ts";
 import { AuthGuard } from "./common/guards/auth.guard.ts";
 import { DatabaseModule } from "./database/database.module.ts";
 import { AuthModule } from "./modules/auth/auth.module.ts";
@@ -38,6 +39,10 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
         WebNotificationsModule,
     ],
     providers: [
+        {
+            provide: APP_FILTER,
+            useClass: HttpExceptionFilter,
+        },
         {
             provide: APP_GUARD,
             useClass: AuthGuard,

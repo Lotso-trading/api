@@ -8,28 +8,40 @@ import {
 import {
     type ArgumentsHost,
     BadRequestException,
+    Controller,
     ForbiddenException,
+    Get,
+    Global,
     HttpException,
     HttpStatus,
+    Module,
     NotFoundException,
     UnauthorizedException,
 } from "@nestjs/common";
+import { APP_FILTER, NestFactory } from "@nestjs/core";
+import { getConnectionToken } from "@nestjs/mongoose";
+import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
 import type { Model } from "mongoose";
 import { ALLOWED_ROLES_KEY } from "../src/common/decorators/auth.decorator.ts";
 import { HttpExceptionFilter } from "../src/common/filters/http-exception.filter.ts";
 import type { RequestWithAuth } from "../src/common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../src/common/pipes/zod-validation.pipe.ts";
+import { sanitizeLogPayload } from "../src/common/utils/log-sanitizer.util.ts";
 import { SystemConfigSchema } from "../src/database/schemas/system-config.schema.ts";
 import {
     type SystemLogDocument,
+    SystemLogModel,
     SystemLogSchema,
 } from "../src/database/schemas/system-log.schema.ts";
 import { UserSchema } from "../src/database/schemas/user.schema.ts";
 import { UserSessionSchema } from "../src/database/schemas/user-session.schema.ts";
-import type { EventsGateway, UserSocketPrincipal } from "../src/modules/gateway/events.gateway.ts";
+import { EventsGateway, type UserSocketPrincipal } from "../src/modules/gateway/events.gateway.ts";
 import { LogsController, PruneLogsQuerySchema } from "../src/modules/logs/logs.controller.ts";
+import { LogsModule } from "../src/modules/logs/logs.module.ts";
 import type { CreateSystemLogInput } from "../src/modules/logs/logs.service.ts";
 import { type LogsQueryOptions, LogsService } from "../src/modules/logs/logs.service.ts";
+import { DiscordNotifierService } from "../src/modules/notifications/discord-notifier.service.ts";
+import type { SystemConfigService } from "../src/modules/system-config/system-config.service.ts";
 
 function findSchemaIndex(
     schemaIndexes: Array<[Record<string, unknown>, Record<string, unknown>]>,
@@ -69,7 +81,8 @@ Deno.test("Schémas V2 MongoDB - déclarent les champs par défaut et tous les i
     assertEquals(findSchemaIndex(logIndexes, { createdAt: -1 }) !== undefined, true);
     assertEquals(findSchemaIndex(logIndexes, { level: 1, createdAt: -1 }) !== undefined, true);
     assertEquals(findSchemaIndex(logIndexes, { source: 1, createdAt: -1 }) !== undefined, true);
-    assertEquals(findSchemaIndex(logIndexes, { createdAtDate: 1 })?.expireAfterSeconds, 30 * 86400);
+    assertEquals(findSchemaIndex(logIndexes, { createdAtDate: 1 }) !== undefined, true);
+    assertEquals(findSchemaIndex(logIndexes, { createdAtDate: 1 })?.expireAfterSeconds, undefined);
 });
 
 Deno.test("LogsService.record - sanitise details, tronque la stack > 4000 chars et diffuse via sendToUsers selon rôle", async () => {
@@ -539,4 +552,191 @@ Deno.test("HttpExceptionFilter - enregistre 500 et 401/403/429 dans LogsService 
     const res404 = invoke(new NotFoundException("Introuvable"));
     assertEquals(res404.status, 404);
     assertEquals(recordedLogs.length, 4);
+
+    // resolveClientIp ignore un X-Forwarded-For forgé sans req.ip
+    invoke(new UnauthorizedException("Forged header test"), {
+        method: "GET",
+        url: "/api/users",
+        headers: { "x-forwarded-for": "198.51.100.42" },
+    });
+    assertEquals(recordedLogs[4]?.details?.ipAddress, undefined);
+});
+
+Deno.test("LogsService - onModuleInit supprime l'index TTL legacy et applique logRetentionDays dynamique", async () => {
+    const droppedIndexes: string[] = [];
+    const deletedFilters: Array<Record<string, unknown>> = [];
+
+    const mockLogModel = {
+        collection: {
+            indexes: () =>
+                Promise.resolve([
+                    { name: "_id_", key: { _id: 1 } },
+                    {
+                        name: "createdAtDate_1",
+                        key: { createdAtDate: 1 },
+                        expireAfterSeconds: 2592000,
+                    },
+                ]),
+            dropIndex: (name: string) => {
+                droppedIndexes.push(name);
+                return Promise.resolve();
+            },
+        },
+        deleteMany: (filter: Record<string, unknown>) => {
+            deletedFilters.push(filter);
+            return { exec: () => Promise.resolve({ deletedCount: 4 }) };
+        },
+    };
+
+    const mockSysCfg = {
+        getPublicConfig: () => Promise.resolve({ logRetentionDays: 7 }),
+    } as unknown as SystemConfigService;
+
+    const service = new LogsService(
+        mockLogModel as unknown as Model<SystemLogDocument>,
+        undefined,
+        undefined,
+        mockSysCfg
+    );
+
+    try {
+        await service.onModuleInit();
+        assertEquals(droppedIndexes, ["createdAtDate_1"]);
+
+        const before = Date.now();
+        const res = await service.runScheduledRetentionPrune();
+        assertEquals(res.deletedCount, 4);
+        const cutoff = (deletedFilters[0]?.createdAt as { $lt?: number } | undefined)?.$lt ?? 0;
+        assertEquals(Math.abs(cutoff - (before - 7 * 86_400_000)) < 1000, true);
+    } finally {
+        service.onModuleDestroy();
+    }
+});
+
+Deno.test("sanitizeLogPayload & DiscordNotifierService - rédige credentials URL, protège __proto__, préserve Error.cause et masque les erreurs webhook", async () => {
+    const urlRedacted = sanitizeLogPayload(
+        "RPC error https://alice:s3cr3t@polygon-rpc.example/v2/abc"
+    );
+    assertEquals(urlRedacted, "RPC error https://[REDACTED]:[REDACTED]@polygon-rpc.example/v2/abc");
+
+    const protoPayload = JSON.parse('{"__proto__":{"polluted":true},"ok":"yes"}') as Record<
+        string,
+        unknown
+    >;
+    const sanitizedObj = sanitizeLogPayload(protoPayload) as Record<string, unknown>;
+    assertEquals(sanitizedObj.ok, "yes");
+    assertEquals(({} as { polluted?: boolean }).polluted, undefined);
+    assertEquals(Object.getOwnPropertyDescriptor(sanitizedObj, "__proto__")?.enumerable, true);
+
+    const rootCause = new Error("Bearer eyJhbGciOiJIUzI1NiJ9.abcdefgh");
+    const wrappedErr = new Error("Outer failure", { cause: rootCause });
+    const sanitizedErr = sanitizeLogPayload(wrappedErr) as Record<string, unknown>;
+    const sanitizedCause = sanitizedErr.cause as Record<string, unknown>;
+    assertEquals(sanitizedCause.name, "Error");
+    assertEquals(String(sanitizedCause.message).includes("eyJhbGciOiJIUzI1NiJ9"), false);
+    assertEquals(sanitizedCause.message, "Bearer [REDACTED]");
+
+    const origFetch = globalThis.fetch;
+    const origWarn = console.warn;
+    const warnings: string[] = [];
+    console.warn = (...args: unknown[]) => {
+        warnings.push(args.map(String).join(" "));
+    };
+    globalThis.fetch = (() =>
+        Promise.reject(
+            new Error(
+                "request to https://discord.com/api/webhooks/123456/ultra-secret-token failed"
+            )
+        )) as typeof fetch;
+
+    try {
+        const notifier = new DiscordNotifierService(
+            "https://discord.com/api/webhooks/123456/ultra-secret-token"
+        );
+        await notifier.sendSummaryAlert({
+            totalCount: 1,
+            wonCount: 1,
+            lostCount: 0,
+            whaleSellCount: 0,
+            totalInvestedUsdc: 10,
+            totalPayoutUsdc: 15,
+            totalRealizedPnlUsdc: 5,
+            winRatePercent: 100,
+        });
+        assertEquals(warnings.length, 1);
+        assertEquals(warnings[0]?.includes("ultra-secret-token"), false);
+        assertEquals(warnings[0]?.includes("https://discord.com/api/webhooks/[REDACTED]"), true);
+    } finally {
+        globalThis.fetch = origFetch;
+        console.warn = origWarn;
+    }
+});
+
+Deno.test("APP_FILTER DI - HttpExceptionFilter reçoit LogsService via NestJS DI et journalise les 500", async () => {
+    const recordedLogs: Array<Record<string, unknown>> = [];
+    const stubLogModel = {
+        create: (doc: Record<string, unknown>) => {
+            const saved = { _id: `di_log_${recordedLogs.length + 1}`, ...doc };
+            recordedLogs.push(saved);
+            return Promise.resolve({ ...saved, toObject: () => saved });
+        },
+        deleteMany: () => ({ exec: () => Promise.resolve({ deletedCount: 0 }) }),
+    };
+
+    const fakeConnection = {
+        models: { [SystemLogModel.name]: stubLogModel },
+        model: () => stubLogModel,
+    };
+
+    @Global()
+    @Module({
+        providers: [{ provide: getConnectionToken(), useValue: fakeConnection }],
+        exports: [getConnectionToken()],
+    })
+    class FakeFilterDbModule {}
+
+    @Controller("probe-err")
+    class ProbeErrController {
+        @Get("boom")
+        boom(): void {
+            throw new Error("Simulated unhandled DB error");
+        }
+    }
+
+    @Module({
+        imports: [FakeFilterDbModule, LogsModule],
+        controllers: [ProbeErrController],
+        providers: [
+            { provide: EventsGateway, useValue: { sendToUsers: () => 0 } },
+            { provide: APP_FILTER, useClass: HttpExceptionFilter },
+        ],
+    })
+    class TestAppFilterModule {}
+
+    const app = await NestFactory.create<NestFastifyApplication>(
+        TestAppFilterModule,
+        new FastifyAdapter({ logger: false }),
+        { logger: false }
+    );
+    app.setGlobalPrefix("api");
+    await app.listen(0, "127.0.0.1");
+    const httpServer = app.getHttpServer() as { address(): { port: number } };
+    const baseUrl = `http://127.0.0.1:${httpServer.address().port}/api`;
+
+    const origError = console.error;
+    console.error = () => {};
+    try {
+        const res = await fetch(`${baseUrl}/probe-err/boom`, {
+            headers: { "x-request-id": "req-di-500" },
+        });
+        assertEquals(res.status, 500);
+        await res.text();
+        await new Promise((r) => setTimeout(r, 15));
+        assertEquals(recordedLogs.length, 1);
+        assertEquals(recordedLogs[0]?.category, "HTTP_INTERNAL_ERROR");
+        assertEquals(recordedLogs[0]?.requestId, "req-di-500");
+    } finally {
+        console.error = origError;
+        await app.close();
+    }
 });

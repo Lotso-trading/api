@@ -23,6 +23,7 @@ import {
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import {
     buildDryRunFilter,
+    matchesActiveExecutionMode,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
 import { buildPaginatedResponse, normalizePagination } from "../../common/utils/pagination.util.ts";
@@ -104,8 +105,12 @@ export class PositionsService implements OnModuleInit {
         }
     }
 
-    private getDryRunFilter(): Record<string, unknown> {
-        return buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
+    private getDryRunFilter(isDryRunOverride?: boolean): Record<string, unknown> {
+        const effectiveDryRun =
+            isDryRunOverride !== undefined
+                ? isDryRunOverride
+                : resolveEffectiveDryRun(this.eventsGateway);
+        return buildDryRunFilter(effectiveDryRun);
     }
 
     onModuleInit(): void {
@@ -265,27 +270,29 @@ export class PositionsService implements OnModuleInit {
         const webNotif = this.webNotificationsService;
         if (!webNotif) return;
 
-        try {
-            const closeNotifPromise =
-                typeof webNotif.notifyPositionClosed === "function"
-                    ? Promise.resolve(webNotif.notifyPositionClosed(mapped, targetContext.target))
-                    : Promise.resolve(null);
-            void closeNotifPromise
-                .then(() => {
-                    if (typeof webNotif.evaluateDailySummaryAndThresholds === "function") {
-                        return webNotif.evaluateDailySummaryAndThresholds();
-                    }
-                    return [];
-                })
-                .catch((err: unknown) =>
+        const tasks: Promise<unknown>[] = [];
+        if (typeof webNotif.notifyPositionClosed === "function") {
+            tasks.push(
+                Promise.resolve().then(() =>
+                    webNotif.notifyPositionClosed(mapped, targetContext.target)
+                )
+            );
+        }
+        if (typeof webNotif.evaluateDailySummaryAndThresholds === "function") {
+            tasks.push(Promise.resolve().then(() => webNotif.evaluateDailySummaryAndThresholds()));
+        }
+        if (tasks.length === 0) return;
+
+        void Promise.allSettled(tasks).then((results) => {
+            for (const res of results) {
+                if (res.status === "rejected") {
                     console.warn(
                         "[PositionsService] Notification web clôture asynchrone ignorée:",
-                        err
-                    )
-                );
-        } catch (err: unknown) {
-            console.warn("[PositionsService] Notification web clôture asynchrone ignorée:", err);
-        }
+                        res.reason
+                    );
+                }
+            }
+        });
     }
 
     private async updateTargetClosedStats(
@@ -344,12 +351,19 @@ export class PositionsService implements OnModuleInit {
      */
     async closePosition(
         conditionId: string,
-        dto: ClosePositionInput
+        dto: ClosePositionInput,
+        isDryRunOverride?: boolean
     ): Promise<OpenPosition | null> {
+        const dryFilter =
+            isDryRunOverride !== undefined
+                ? buildDryRunFilter(isDryRunOverride)
+                : !dto.positionId
+                  ? this.getDryRunFilter()
+                  : {};
         const lookupFilter: Record<string, unknown> = {
             conditionId,
             status: { $ne: "CLOSED" },
-            ...(!dto.positionId ? this.getDryRunFilter() : {}),
+            ...dryFilter,
         };
         if (dto.positionId) {
             lookupFilter.positionId = dto.positionId;
@@ -422,14 +436,20 @@ export class PositionsService implements OnModuleInit {
         }
 
         const mapped = this.mapToPosition(updatedDoc.toObject());
-        this.eventsGateway.broadcast("position:closed", {
+        const closedPayload = {
             conditionId: updatedDoc.conditionId,
             positionId: updatedDoc.positionId,
             closeReason: dto.closeReason,
             settledPayoutUsdc,
             realizedPnlUsdc,
             position: mapped,
-        });
+        };
+        const matchesActiveMode = matchesActiveExecutionMode(mapped.isDryRun, this.eventsGateway);
+        if (matchesActiveMode) {
+            this.eventsGateway.broadcast("position:closed", closedPayload);
+        } else {
+            this.eventsGateway.sendToBots?.("position:closed", closedPayload);
+        }
 
         const targetOutcome: "WIN" | "LOSS" | "CANCELLED" = isCancelled
             ? "CANCELLED"
@@ -437,11 +457,13 @@ export class PositionsService implements OnModuleInit {
               ? "WIN"
               : "LOSS";
 
-        await this.updateTargetClosedStats(
-            updatedDoc.targetAddress,
-            realizedPnlUsdc,
-            targetOutcome
-        );
+        if (matchesActiveMode) {
+            await this.updateTargetClosedStats(
+                updatedDoc.targetAddress,
+                realizedPnlUsdc,
+                targetOutcome
+            );
+        }
 
         const targetContext = await this.resolveTargetNotificationContext(updatedDoc.targetAddress);
         this.triggerClosedNotifications(mapped, targetContext);
@@ -449,12 +471,12 @@ export class PositionsService implements OnModuleInit {
         return mapped;
     }
 
-    async findAll(): Promise<OpenPosition[]> {
+    async findAll(isDryRunOverride?: boolean): Promise<OpenPosition[]> {
         const docs = await this.positionModel
             .find({
                 status: { $ne: "CLOSED" },
                 totalShares: { $gt: 0 },
-                ...this.getDryRunFilter(),
+                ...this.getDryRunFilter(isDryRunOverride),
             })
             .sort({ updatedAt: -1 })
             .lean()
@@ -503,11 +525,11 @@ export class PositionsService implements OnModuleInit {
         return formatClosedPositionsTotals(statsDoc);
     }
 
-    async findUnredeemedWinningPositions(): Promise<OpenPosition[]> {
+    async findUnredeemedWinningPositions(isDryRunOverride?: boolean): Promise<OpenPosition[]> {
         const docs = await this.positionModel
             .find({
                 status: "CLOSED",
-                ...this.getDryRunFilter(),
+                ...this.getDryRunFilter(isDryRunOverride),
                 closeReason: { $in: ["RESOLVED_WIN", "RESOLVED_CANCELLED"] },
                 settledPayoutUsdc: { $gt: 0 },
                 $or: [
@@ -523,9 +545,13 @@ export class PositionsService implements OnModuleInit {
         return docs.map((doc) => this.mapToPosition(doc));
     }
 
-    async recordPositionRedeemed(conditionId: string, txHash: string): Promise<OpenPosition> {
+    async recordPositionRedeemed(
+        conditionId: string,
+        txHash: string,
+        isDryRunOverride?: boolean
+    ): Promise<OpenPosition> {
         const now = Date.now();
-        const dryFilter = this.getDryRunFilter();
+        const dryFilter = this.getDryRunFilter(isDryRunOverride);
         let updated: Record<string, unknown> | null = null;
 
         if (typeof this.positionModel.updateMany === "function") {
@@ -587,13 +613,15 @@ export class PositionsService implements OnModuleInit {
         }
 
         const mapped = this.mapToPosition(updated);
-        this.eventsGateway.broadcast("position:redeemed", {
-            conditionId,
-            positionId: mapped.id,
-            txHash,
-            settledPayoutUsdc: mapped.settledPayoutUsdc,
-            position: mapped,
-        });
+        if (matchesActiveExecutionMode(mapped.isDryRun, this.eventsGateway)) {
+            this.eventsGateway.broadcast("position:redeemed", {
+                conditionId,
+                positionId: mapped.id,
+                txHash,
+                settledPayoutUsdc: mapped.settledPayoutUsdc,
+                position: mapped,
+            });
+        }
 
         this.resolveOptionalDependencies();
         const webNotif = this.webNotificationsService;
@@ -915,7 +943,9 @@ export class PositionsService implements OnModuleInit {
         }
 
         const result = this.mapToPosition(savedDoc.toObject());
-        this.eventsGateway.broadcast("position:updated", result);
+        if (matchesActiveExecutionMode(result.isDryRun, this.eventsGateway)) {
+            this.eventsGateway.broadcast("position:updated", result);
+        }
         return result;
     }
 
@@ -962,20 +992,28 @@ export class PositionsService implements OnModuleInit {
             if (!updated) return null;
 
             const mapped = this.mapToPosition(updated.toObject());
-            this.eventsGateway.broadcast("position:closed", {
+            const closedPayload = {
                 conditionId: trade.conditionId,
                 positionId: updated.positionId,
                 closeReason: "WHALE_SELL",
                 settledPayoutUsdc: proceeds,
                 realizedPnlUsdc: updated.realizedPnlUsdc,
                 position: mapped,
-            });
-
-            await this.updateTargetClosedStats(
-                updated.targetAddress,
-                updated.realizedPnlUsdc ?? 0,
-                (updated.realizedPnlUsdc ?? 0) > 0 ? "WIN" : "LOSS"
+            };
+            const matchesActiveMode = matchesActiveExecutionMode(
+                mapped.isDryRun,
+                this.eventsGateway
             );
+            if (matchesActiveMode) {
+                this.eventsGateway.broadcast("position:closed", closedPayload);
+                await this.updateTargetClosedStats(
+                    updated.targetAddress,
+                    updated.realizedPnlUsdc ?? 0,
+                    (updated.realizedPnlUsdc ?? 0) > 0 ? "WIN" : "LOSS"
+                );
+            } else {
+                this.eventsGateway.sendToBots?.("position:closed", closedPayload);
+            }
 
             const targetContext = await this.resolveTargetNotificationContext(
                 updated.targetAddress
@@ -998,7 +1036,9 @@ export class PositionsService implements OnModuleInit {
 
         const saved = await existing.save();
         const result = this.mapToPosition(saved.toObject());
-        this.eventsGateway.broadcast("position:updated", result);
+        if (matchesActiveExecutionMode(result.isDryRun, this.eventsGateway)) {
+            this.eventsGateway.broadcast("position:updated", result);
+        }
         return result;
     }
 

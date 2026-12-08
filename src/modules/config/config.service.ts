@@ -245,7 +245,7 @@ export class BotConfigService implements OnModuleInit {
             const created = new this.configModel({
                 key: "singleton",
                 ...DEFAULT_RISK_CONFIG,
-                dryRun: this.getEffectiveDryRun(),
+                dryRun: DEFAULT_RISK_CONFIG.dryRun,
             });
             const saved = await created.save();
             doc = saved.toObject();

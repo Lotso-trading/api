@@ -45,6 +45,7 @@ import type { UserDocument } from "../src/database/schemas/user.schema.ts";
 import { UserModel } from "../src/database/schemas/user.schema.ts";
 import type { UserSessionDocument } from "../src/database/schemas/user-session.schema.ts";
 import { UserSessionModel } from "../src/database/schemas/user-session.schema.ts";
+import { AuthController } from "../src/modules/auth/auth.controller.ts";
 import { AuthModule } from "../src/modules/auth/auth.module.ts";
 import { AuthService } from "../src/modules/auth/auth.service.ts";
 import { EventsGateway } from "../src/modules/gateway/events.gateway.ts";
@@ -1487,4 +1488,88 @@ Deno.test("Intégration HTTP Fastify/NestJS - AuthModule + UsersModule + Account
             else Deno.env.delete(key);
         }
     }
+});
+
+Deno.test("AuthService & AuthController - confirmTwoFactorSetup atomique/déchiffrement, verifyRequestSession twoFactorSetupRequired et isHttpsRequest", async () => {
+    const { authService, usersCol } = createTestSuiteContext(true);
+    await authService.onModuleInit();
+
+    const admin = await authService.setupInitialAdmin({
+        username: "twofaadmin",
+        password: "Strong$Password2026!",
+    });
+
+    // verifyRequestSession retourne twoFactorSetupRequired=true pour ADMIN sans 2FA
+    const sessBefore = await authService.verifyRequestSession(`Bearer ${admin.accessToken}`);
+    assertEquals(sessBefore.authenticated, true);
+    assertEquals(sessBefore.twoFactorSetupRequired, true);
+    AuthSessionStatusSchema.parse(sessBefore);
+
+    // Secret temporaire corrompu -> BadRequestException propre
+    const setupRes = await authService.beginTwoFactorSetup(admin.user.id);
+    const storedUser = usersCol.docs.find((u) => String(u._id) === admin.user.id);
+    if (!storedUser) throw new Error("Missing user doc");
+    const validEncrypted = storedUser.twoFactorSecretEncrypted;
+    storedUser.twoFactorSecretEncrypted = "enc:v1:corrupted:ciphertext";
+
+    await assertRejects(
+        () => authService.confirmTwoFactorSetup(admin.user.id, "123456"),
+        BadRequestException,
+        "Secret 2FA temporaire illisible"
+    );
+
+    // Restauration secret valide + confirmations concurrentes -> une seule réussit, l'autre rejette
+    storedUser.twoFactorSecretEncrypted = validEncrypted;
+    const step = Math.floor(Date.now() / 1000 / 30);
+    const validTotp = await computeTotpCode(setupRes.secret, step);
+    const settled = await Promise.allSettled([
+        authService.confirmTwoFactorSetup(admin.user.id, validTotp),
+        authService.confirmTwoFactorSetup(admin.user.id, validTotp),
+    ]);
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+    assertEquals(fulfilled.length, 1);
+    assertEquals(rejected.length, 1);
+
+    // Après activation 2FA, verifyRequestSession retourne twoFactorSetupRequired=false
+    const sessAfter = await authService.verifyRequestSession(`Bearer ${admin.accessToken}`);
+    assertEquals(sessAfter.twoFactorSetupRequired, false);
+
+    // AuthController ignore X-Forwarded-Proto: https forgé si req.secure/protocol sont http
+    const controller = new AuthController(authService);
+    const setCookieValues: string[] = [];
+    await controller.login(
+        { username: "twofaadmin", password: "Strong$Password2026!" },
+        {
+            ip: "127.0.0.1",
+            protocol: "http",
+            secure: false,
+            headers: { "x-forwarded-proto": "https" },
+        },
+        { header: (_name: string, value: string) => setCookieValues.push(value) }
+    );
+    // Challenge 2FA (pas de cookie émis), testons sur logout qui émet toujours le cookie de nettoyage
+    setCookieValues.length = 0;
+    await controller.logout(
+        undefined,
+        undefined,
+        {
+            ip: "127.0.0.1",
+            protocol: "http",
+            secure: false,
+            headers: { "x-forwarded-proto": "https" },
+        },
+        { header: (_name: string, value: string) => setCookieValues.push(value) }
+    );
+    assertEquals(setCookieValues.length, 1);
+    assertEquals(setCookieValues[0]?.includes("; Secure"), false);
+
+    setCookieValues.length = 0;
+    await controller.logout(
+        undefined,
+        undefined,
+        { ip: "127.0.0.1", protocol: "https", secure: true, headers: {} },
+        { header: (_name: string, value: string) => setCookieValues.push(value) }
+    );
+    assertEquals(setCookieValues[0]?.includes("; Secure"), true);
 });

@@ -185,6 +185,11 @@ export class WebNotificationsService implements OnModuleInit, OnModuleDestroy {
     private moduleRefResolved = false;
     private schedulerTimer: ReturnType<typeof setInterval> | null = null;
     private isEvaluatingDaily = false;
+    private reEvaluateRequested = false;
+    private pendingReEvaluationArgs: {
+        nowMs: number;
+        overrides?: EvaluateDailyOptions;
+    } | null = null;
 
     constructor(
         @InjectModel(WebNotificationModel.name)
@@ -646,6 +651,8 @@ export class WebNotificationsService implements OnModuleInit, OnModuleDestroy {
         overrides?: EvaluateDailyOptions
     ): Promise<WebNotification[]> {
         if (this.isEvaluatingDaily) {
+            this.reEvaluateRequested = true;
+            this.pendingReEvaluationArgs = { nowMs, overrides };
             return [];
         }
         this.isEvaluatingDaily = true;
@@ -753,6 +760,20 @@ export class WebNotificationsService implements OnModuleInit, OnModuleDestroy {
             return created;
         } finally {
             this.isEvaluatingDaily = false;
+            if (this.reEvaluateRequested) {
+                const pending = this.pendingReEvaluationArgs;
+                this.reEvaluateRequested = false;
+                this.pendingReEvaluationArgs = null;
+                void this.evaluateDailySummaryAndThresholds(
+                    pending?.nowMs ?? Date.now(),
+                    pending?.overrides
+                ).catch((err: unknown) => {
+                    console.warn(
+                        "[WebNotificationsService] Ré-évaluation journalière différée ignorée:",
+                        err instanceof Error ? err.message : String(err)
+                    );
+                });
+            }
         }
     }
 

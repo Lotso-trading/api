@@ -8,6 +8,7 @@ import {
 import { Inject, Injectable, type OnModuleInit, Optional } from "@nestjs/common";
 import { ModuleRef } from "@nestjs/core";
 import { SYSTEM_CONFIG_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
+import { sanitizeLogPayload } from "../../common/utils/log-sanitizer.util.ts";
 import type { SystemConfigService } from "../system-config/system-config.service.ts";
 
 export const DISCORD_NOTIFIER_WEBHOOK_OVERRIDE = "DISCORD_NOTIFIER_WEBHOOK_OVERRIDE";
@@ -102,10 +103,9 @@ export class DiscordNotifierService implements OnModuleInit {
                 console.warn(`[DiscordNotifier] Erreur réponse webhook: HTTP ${res.status}`);
             }
         } catch (err: unknown) {
-            console.warn(
-                "[DiscordNotifier] Échec d'envoi du webhook Discord:",
-                err instanceof Error ? err.message : String(err)
-            );
+            const rawMessage = err instanceof Error ? err.message : String(err);
+            const safeMessage = String(sanitizeLogPayload(rawMessage) ?? "Erreur réseau");
+            console.warn("[DiscordNotifier] Échec d'envoi du webhook Discord:", safeMessage);
         }
     }
 

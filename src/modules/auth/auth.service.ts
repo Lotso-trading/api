@@ -115,6 +115,7 @@ export interface BotRequestVerificationInput {
     readonly url?: string;
     readonly ipAddress?: string;
     readonly nowMs?: number;
+    readonly skipAuditLog?: boolean;
 }
 
 interface LoginAttemptBucket {
@@ -1208,7 +1209,14 @@ export class AuthService implements OnModuleInit {
         }
 
         const keyBytes = await this.ensureEncryptionKey();
-        const secret = decryptSecret(encryptedSecret, keyBytes);
+        let secret: string;
+        try {
+            secret = decryptSecret(encryptedSecret, keyBytes);
+        } catch {
+            throw new BadRequestException(
+                "Secret 2FA temporaire illisible, veuillez relancer la configuration 2FA"
+            );
+        }
         const verification = await verifyTotpCode(secret, code.trim());
         if (!verification.valid || verification.matchedStep === null) {
             throw new UnauthorizedException("Code TOTP de confirmation invalide");
@@ -1219,18 +1227,23 @@ export class AuthService implements OnModuleInit {
             backupCodes.map((bc) => hashPassword(normalizeBackupCode(bc)))
         );
 
-        await userModel
-            .updateOne(
-                { _id: userId },
+        const activated = await userModel
+            .findOneAndUpdate(
+                { _id: userId, twoFactorEnabled: false },
                 {
                     $set: {
                         twoFactorEnabled: true,
                         twoFactorBackupCodesHash: backupHashes,
                         lastUsedTotpStep: verification.matchedStep,
                     },
-                }
+                },
+                { returnDocument: "after" }
             )
+            .lean()
             .exec();
+        if (!activated) {
+            throw new BadRequestException("La double authentification est déjà activée");
+        }
 
         await this.safeRecordLog({
             level: "INFO",
@@ -1311,6 +1324,28 @@ export class AuthService implements OnModuleInit {
         return await constantTimeEquals(candidateKey.trim(), this.config.botInternalApiKey);
     }
 
+    private async recordBotAuthFailure(
+        input: BotRequestVerificationInput,
+        reason: string,
+        message: string,
+        method: string,
+        path: string
+    ): Promise<void> {
+        if (input.skipAuditLog) return;
+        await this.safeRecordLog({
+            level: "WARN",
+            source: "AUTH",
+            category: "BOT_AUTH_FAILED",
+            message,
+            details: {
+                reason,
+                method,
+                path,
+                ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
+            },
+        });
+    }
+
     async verifyBotRequest(input: BotRequestVerificationInput): Promise<boolean> {
         const method = (input.method?.trim() || "GET").toUpperCase();
         const path = extractCanonicalBotPath(input.url);
@@ -1318,18 +1353,13 @@ export class AuthService implements OnModuleInit {
 
         const validKey = await constantTimeEquals(candidateKey, this.config.botInternalApiKey);
         if (!validKey) {
-            await this.safeRecordLog({
-                level: "WARN",
-                source: "AUTH",
-                category: "BOT_AUTH_FAILED",
-                message: "Échec d'authentification bot : clé API interne invalide ou absente",
-                details: {
-                    reason: "INVALID_API_KEY",
-                    method,
-                    path,
-                    ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                },
-            });
+            await this.recordBotAuthFailure(
+                input,
+                "INVALID_API_KEY",
+                "Échec d'authentification bot : clé API interne invalide ou absente",
+                method,
+                path
+            );
             return false;
         }
 
@@ -1340,34 +1370,24 @@ export class AuthService implements OnModuleInit {
             const rawSignature = input.signature?.trim().toLowerCase() ?? "";
 
             if (!rawTimestamp || !rawSignature) {
-                await this.safeRecordLog({
-                    level: "WARN",
-                    source: "AUTH",
-                    category: "BOT_AUTH_FAILED",
-                    message: "Échec d'authentification bot : en-tête HMAC incomplet",
-                    details: {
-                        reason: "MISSING_HMAC_HEADER",
-                        method,
-                        path,
-                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                    },
-                });
+                await this.recordBotAuthFailure(
+                    input,
+                    "MISSING_HMAC_HEADER",
+                    "Échec d'authentification bot : en-tête HMAC incomplet",
+                    method,
+                    path
+                );
                 return false;
             }
 
             if (!/^\d{1,16}$/.test(rawTimestamp)) {
-                await this.safeRecordLog({
-                    level: "WARN",
-                    source: "AUTH",
-                    category: "BOT_AUTH_FAILED",
-                    message: "Échec d'authentification bot : horodatage HMAC invalide",
-                    details: {
-                        reason: "INVALID_HMAC_TIMESTAMP",
-                        method,
-                        path,
-                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                    },
-                });
+                await this.recordBotAuthFailure(
+                    input,
+                    "INVALID_HMAC_TIMESTAMP",
+                    "Échec d'authentification bot : horodatage HMAC invalide",
+                    method,
+                    path
+                );
                 return false;
             }
 
@@ -1377,34 +1397,24 @@ export class AuthService implements OnModuleInit {
                 !Number.isFinite(timestampMs) ||
                 Math.abs(nowMs - timestampMs) > BOT_HMAC_REPLAY_WINDOW_MS
             ) {
-                await this.safeRecordLog({
-                    level: "WARN",
-                    source: "AUTH",
-                    category: "BOT_AUTH_FAILED",
-                    message: "Échec d'authentification bot : fenêtre anti-rejeu HMAC dépassée",
-                    details: {
-                        reason: "EXPIRED_HMAC_TIMESTAMP",
-                        method,
-                        path,
-                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                    },
-                });
+                await this.recordBotAuthFailure(
+                    input,
+                    "EXPIRED_HMAC_TIMESTAMP",
+                    "Échec d'authentification bot : fenêtre anti-rejeu HMAC dépassée",
+                    method,
+                    path
+                );
                 return false;
             }
 
             if (!/^[0-9a-f]{64}$/.test(rawSignature)) {
-                await this.safeRecordLog({
-                    level: "WARN",
-                    source: "AUTH",
-                    category: "BOT_AUTH_FAILED",
-                    message: "Échec d'authentification bot : format de signature HMAC invalide",
-                    details: {
-                        reason: "MALFORMED_HMAC_SIGNATURE",
-                        method,
-                        path,
-                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                    },
-                });
+                await this.recordBotAuthFailure(
+                    input,
+                    "MALFORMED_HMAC_SIGNATURE",
+                    "Échec d'authentification bot : format de signature HMAC invalide",
+                    method,
+                    path
+                );
                 return false;
             }
 
@@ -1415,18 +1425,13 @@ export class AuthService implements OnModuleInit {
 
             const sigValid = await constantTimeEquals(rawSignature, expectedSignature);
             if (!sigValid) {
-                await this.safeRecordLog({
-                    level: "WARN",
-                    source: "AUTH",
-                    category: "BOT_AUTH_FAILED",
-                    message: "Échec d'authentification bot : signature HMAC-SHA256 invalide",
-                    details: {
-                        reason: "HMAC_SIGNATURE_MISMATCH",
-                        method,
-                        path,
-                        ...(input.ipAddress ? { ipAddress: input.ipAddress } : {}),
-                    },
-                });
+                await this.recordBotAuthFailure(
+                    input,
+                    "HMAC_SIGNATURE_MISMATCH",
+                    "Échec d'authentification bot : signature HMAC-SHA256 invalide",
+                    method,
+                    path
+                );
                 return false;
             }
         }
@@ -1478,9 +1483,14 @@ export class AuthService implements OnModuleInit {
         }
 
         const user = mapUserToProfile(userDoc);
+        const twoFactorSetupRequired =
+            user.role === "ADMIN" && user.twoFactorEnabled !== true
+                ? await this.isAdminTwoFactorRequired()
+                : false;
         return {
             authenticated: true,
             setupRequired: false,
+            twoFactorSetupRequired,
             role: payload.role,
             userRole: user.role,
             sessionId: payload.sid,

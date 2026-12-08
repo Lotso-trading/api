@@ -6,10 +6,12 @@ import {
     PeriodSummaryQuerySchema,
     type PeriodSummaryResponse,
 } from "@lotso-trading/shared";
-import { Controller, Get, Query } from "@nestjs/common";
+import { Controller, Get, Query, Req } from "@nestjs/common";
 import { z } from "zod";
 import { Public } from "../../common/decorators/auth.decorator.ts";
+import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
+import { OptionalIsDryRunQuerySchema } from "../positions/dto/positions-query.schema.ts";
 import type { GlobalMetrics, PerformancePoint } from "./metrics.service.ts";
 import { MetricsService } from "./metrics.service.ts";
 
@@ -25,8 +27,13 @@ export class MetricsController {
 
     @Public()
     @Get()
-    async getMetrics(): Promise<GlobalMetrics> {
-        return await this.metricsService.getMetrics();
+    async getMetrics(
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() req?: RequestWithAuth
+    ): Promise<GlobalMetrics> {
+        const canOverride = req?.auth?.role === "bot" || req?.auth?.userRole === "ADMIN";
+        return await this.metricsService.getMetrics(canOverride ? isDryRun : undefined);
     }
 
     @Public()
