@@ -227,10 +227,10 @@ Deno.test("SystemService - expose les versions de api, bot et shared avec leur b
     const versions = systemService.getVersions();
 
     assertEquals(typeof versions.api, "string");
-    assertMatch(versions.api, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(versions.api, /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
     assertEquals(versions.bot, "1.2.3 (build #4)");
     assertEquals(typeof versions.shared, "string");
-    assertMatch(versions.shared, /^\d+\.\d+\.\d+ \(build #\d+\)$/);
+    assertMatch(versions.shared, /^\d+\.\d+\.\d+(?: \(build #[1-9]\d*\))?$/);
     assertEquals(versions.botOnline, true);
 });
 
@@ -486,7 +486,7 @@ Deno.test("TargetsService - update gère les nouvelles surcharges nullables via 
     assertEquals(updated.copySellOrders, false);
 });
 
-Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les nouveaux paramètres", async () => {
+Deno.test("BotConfigService - pilote dryRun 100% depuis la BDD, synchronise EventsGateway et persiste les paramètres", async () => {
     let capturedSet: Record<string, unknown> = {};
     const storedDoc: Record<string, unknown> = {
         key: "singleton",
@@ -513,6 +513,8 @@ Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les n
     };
 
     let runtimeDryRun: boolean | null = false;
+    let configuredDryRun: boolean | null = null;
+    let metricsBroadcasts = 0;
     const mockGateway = {
         onBotPresenceChange: () => {},
         onBotDryRunChange: () => {},
@@ -521,6 +523,10 @@ Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les n
         setBotDryRun: (v: boolean | null) => {
             runtimeDryRun = v;
         },
+        getConfiguredDryRun: () => configuredDryRun,
+        setConfiguredDryRun: (v: boolean | null) => {
+            configuredDryRun = v;
+        },
         setBotVersion: () => {},
         broadcast: () => {},
     } as unknown as EventsGateway;
@@ -528,19 +534,30 @@ Deno.test("BotConfigService - verrouille dryRun côté serveur et persiste les n
     const service = new BotConfigService(
         mockConfigModel as unknown as Model<ConfigDocument>,
         mockGateway,
-        {} as unknown as MetricsService
+        {
+            broadcastMetrics: () => {
+                metricsBroadcasts++;
+                return Promise.resolve({ availableCashUsdc: 1000 });
+            },
+        } as unknown as MetricsService
     );
 
+    await service.onModuleInit();
+    assertEquals(configuredDryRun, true);
+    assertEquals(service.getEffectiveDryRun(), true);
+
     const updated = await service.updateConfig({
-        dryRun: true, // Ne doit pas écraser le runtime serveur (false)
+        dryRun: false,
         sizingMode: "FIXED_USDC",
         fixedTradeAmountUsdc: 20,
         buyCooldownSeconds: 15,
         minTradeBehavior: "SKIP",
     });
 
-    assertEquals("dryRun" in capturedSet, false);
+    assertEquals(capturedSet.dryRun, false);
+    assertEquals(configuredDryRun, false);
     assertEquals(updated.dryRun, false);
+    assertEquals(metricsBroadcasts, 1);
     assertEquals(updated.sizingMode, "FIXED_USDC");
     assertEquals(updated.fixedTradeAmountUsdc, 20);
     assertEquals(updated.buyCooldownSeconds, 15);

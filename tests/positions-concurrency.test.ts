@@ -9,11 +9,6 @@ import { DiscordNotifierService } from "../src/modules/notifications/discord-not
 import { PositionsService } from "../src/modules/positions/positions.service.ts";
 
 Deno.test("DiscordNotifierService - déduplique et refuse les alertes multiples pour la même position", async () => {
-    Deno.env.set(
-        "DISCORD_CLOSED_POSITIONS_WEBHOOK_URL",
-        "https://discord.com/api/webhooks/test/mock"
-    );
-
     let fetchCallCount = 0;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = ((_url: string | URL | Request, _init?: RequestInit) => {
@@ -22,7 +17,7 @@ Deno.test("DiscordNotifierService - déduplique et refuse les alertes multiples 
     }) as typeof fetch;
 
     try {
-        const notifier = new DiscordNotifierService();
+        const notifier = new DiscordNotifierService("https://discord.com/api/webhooks/test/mock");
         const mockPosition: OpenPosition = {
             id: "pos_club_leon_test",
             conditionId: "0x3600ff94dca8fb5c158e9770a9ddea2c2808a8db7cb7339b85c6a667fe9c4b47",
@@ -54,7 +49,6 @@ Deno.test("DiscordNotifierService - déduplique et refuse les alertes multiples 
         assertEquals(fetchCallCount, 1, "Les alertes doublons doivent être strictement ignorées");
     } finally {
         globalThis.fetch = originalFetch;
-        Deno.env.delete("DISCORD_CLOSED_POSITIONS_WEBHOOK_URL");
     }
 });
 

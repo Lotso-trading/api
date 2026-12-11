@@ -24,8 +24,31 @@ function isTrackableConditionId(conditionId: string): boolean {
     return true;
 }
 
+interface AggregatedUnresolvedMarketRow {
+    conditionId?: unknown;
+    assetAddress?: unknown;
+    outcomeLabel?: unknown;
+    marketSlug?: unknown;
+    endDate?: unknown;
+    minDetectedAt?: unknown;
+}
+
+function resolveMarketPriorityTimestamp(endDate: unknown, minDetectedAt: unknown): number {
+    if (typeof endDate === "string" && endDate.trim().length > 0) {
+        const parsed = Date.parse(endDate);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    }
+    const detected = Number(minDetectedAt);
+    return Number.isFinite(detected) && detected > 0 ? detected : Number.MAX_SAFE_INTEGER;
+}
+
 @Injectable()
 export class WhaleTradesService {
+    private readonly lastCheckedMarketAt = new Map<string, number>();
+    private readonly checkedMarketTtlMs = 60 * 60 * 1000;
+
     constructor(
         @InjectModel(WhaleTradeModel.name)
         private readonly whaleTradeModel: Model<WhaleTradeDocument>,
@@ -33,6 +56,15 @@ export class WhaleTradesService {
         @Optional()
         private readonly metadataService?: PolymarketMetadataService
     ) {}
+
+    private pruneCheckedMarkets(now: number): void {
+        if (this.lastCheckedMarketAt.size <= 5000) return;
+        for (const [key, checkedAt] of this.lastCheckedMarketAt.entries()) {
+            if (now - checkedAt > this.checkedMarketTtlMs) {
+                this.lastCheckedMarketAt.delete(key);
+            }
+        }
+    }
 
     async recordWhaleTrade(dto: WhaleTradeRecord): Promise<WhaleTradeRecord> {
         const existing = await this.whaleTradeModel
@@ -102,9 +134,78 @@ export class WhaleTradesService {
 
     async findUnresolvedMarkets(limit = 30): Promise<UnresolvedWhaleTradeMarket[]> {
         const dryFilter = buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
+        const now = Date.now();
+        this.pruneCheckedMarkets(now);
+
+        const modelWithAggregate = this.whaleTradeModel as unknown as {
+            aggregate?: (pipeline: Record<string, unknown>[]) => {
+                exec?: () => Promise<AggregatedUnresolvedMarketRow[]>;
+            } & PromiseLike<AggregatedUnresolvedMarketRow[]>;
+        };
+
+        if (typeof modelWithAggregate.aggregate === "function") {
+            const aggQuery = modelWithAggregate.aggregate([
+                { $match: { resolutionStatus: "OPEN", ...dryFilter } },
+                {
+                    $group: {
+                        _id: {
+                            conditionId: { $toLower: "$conditionId" },
+                            outcomeLabel: { $toLower: { $ifNull: ["$outcomeLabel", ""] } },
+                        },
+                        conditionId: { $first: "$conditionId" },
+                        assetAddress: { $first: "$assetAddress" },
+                        outcomeLabel: { $first: "$outcomeLabel" },
+                        marketSlug: { $first: "$marketSlug" },
+                        endDate: { $first: "$endDate" },
+                        minDetectedAt: { $min: "$detectedAt" },
+                    },
+                },
+            ]);
+            const rows =
+                typeof aggQuery.exec === "function" ? await aggQuery.exec() : await aggQuery;
+
+            const deduped = new Map<
+                string,
+                { market: UnresolvedWhaleTradeMarket; lastChecked: number; priorityTs: number }
+            >();
+
+            for (const row of rows) {
+                const conditionId = String(row.conditionId || "");
+                if (!isTrackableConditionId(conditionId)) continue;
+
+                const outcomeLabel = row.outcomeLabel ? String(row.outcomeLabel) : undefined;
+                const dedupeKey = `${conditionId.toLowerCase()}:${(outcomeLabel ?? "").trim().toLowerCase()}`;
+                if (deduped.has(dedupeKey)) continue;
+
+                deduped.set(dedupeKey, {
+                    market: {
+                        conditionId,
+                        assetAddress: row.assetAddress ? String(row.assetAddress) : undefined,
+                        outcomeLabel,
+                        marketSlug: row.marketSlug ? String(row.marketSlug) : undefined,
+                    },
+                    lastChecked: this.lastCheckedMarketAt.get(dedupeKey) ?? 0,
+                    priorityTs: resolveMarketPriorityTimestamp(row.endDate, row.minDetectedAt),
+                });
+            }
+
+            const sorted = Array.from(deduped.entries()).sort((a, b) => {
+                if (a[1].lastChecked !== b[1].lastChecked) {
+                    return a[1].lastChecked - b[1].lastChecked;
+                }
+                return a[1].priorityTs - b[1].priorityTs;
+            });
+
+            const selected = sorted.slice(0, limit);
+            for (const [dedupeKey] of selected) {
+                this.lastCheckedMarketAt.set(dedupeKey, now);
+            }
+            return selected.map(([, entry]) => entry.market);
+        }
+
         const docs = await this.whaleTradeModel
             .find({ resolutionStatus: "OPEN", ...dryFilter })
-            .sort({ detectedAt: -1 })
+            .sort({ detectedAt: 1 })
             .limit(Math.max(limit * 4, 100))
             .lean()
             .exec();

@@ -1,4 +1,9 @@
-import type { SizingMode, TargetTraderStats } from "@lotso-trading/shared";
+import type {
+    MinTradeBehavior,
+    SellExitStrategy,
+    SizingMode,
+    TargetTraderStats,
+} from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
 
@@ -27,6 +32,32 @@ export class TargetStatsModel implements TargetTraderStats {
 
 const TargetStatsSchema = SchemaFactory.createForClass(TargetStatsModel);
 
+@Schema({ _id: false })
+export class TargetNotificationsModel {
+    @Prop({ required: true, default: true })
+    webEnabled!: boolean;
+
+    @Prop({ required: true, default: true })
+    discordEnabled!: boolean;
+
+    @Prop({ required: true, default: true })
+    notifyOnBuy!: boolean;
+
+    @Prop({ required: true, default: true })
+    notifyOnSell!: boolean;
+
+    @Prop({ required: true, default: false })
+    notifyOnReject!: boolean;
+
+    @Prop({ required: true, default: true })
+    notifyOnClose!: boolean;
+
+    @Prop({ type: String, required: false })
+    discordWebhookUrlEncrypted?: string;
+}
+
+export const TargetNotificationsSchema = SchemaFactory.createForClass(TargetNotificationsModel);
+
 @Schema({ timestamps: true, collection: "targets" })
 export class TargetModel {
     @Prop({ required: true, unique: true, index: true, lowercase: true, trim: true })
@@ -54,22 +85,61 @@ export class TargetModel {
     sizingModeOverride?: SizingMode;
 
     @Prop({ required: false })
+    balancePercentPerTrade?: number;
+
+    @Prop({ required: false })
     fixedAmountUsdc?: number;
+
+    @Prop({ required: false })
+    whaleProportionPercent?: number;
+
+    @Prop({ required: false })
+    maxSlippagePercent?: number;
+
+    @Prop({ required: false })
+    rejectWhenOrderbookUnavailable?: boolean;
 
     @Prop({ required: false })
     maxExposureUsdc?: number;
 
     @Prop({ required: false })
+    minTradeSizeUsdc?: number;
+
+    @Prop({ type: String, required: false })
+    minTradeBehavior?: MinTradeBehavior;
+
+    @Prop({ required: false })
     minWhaleTradeUsdc?: number;
 
     @Prop({ required: false })
+    buyCooldownSeconds?: number;
+
+    @Prop({ required: false })
+    allowMarketAccumulation?: boolean;
+
+    @Prop({ required: false })
     copySellOrders?: boolean;
+
+    @Prop({ type: String, required: false })
+    sellExitStrategy?: SellExitStrategy;
+
+    @Prop({ required: false })
+    sellExitPercent?: number;
+
+    @Prop({ required: false })
+    autoRedeemEnabled?: boolean;
 
     @Prop({ required: false })
     minPrice?: number;
 
     @Prop({ required: false })
     maxPrice?: number;
+
+    @Prop({ required: false, default: false })
+    simulationMode?: boolean;
+
+    @Prop({ type: TargetNotificationsSchema, required: false })
+    notifications?: TargetNotificationsModel;
 
     @Prop({ type: TargetStatsSchema, default: () => ({}) })
     stats!: TargetStatsModel;

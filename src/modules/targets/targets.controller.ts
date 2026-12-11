@@ -6,7 +6,7 @@ import {
     UpdateTargetInputSchema,
 } from "@lotso-trading/shared";
 import { Body, Controller, Delete, Get, Param, Patch, Post } from "@nestjs/common";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { TargetsService } from "./targets.service.ts";
@@ -15,19 +15,19 @@ import { TargetsService } from "./targets.service.ts";
 export class TargetsController {
     constructor(private readonly targetsService: TargetsService) {}
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get()
     async findAll(): Promise<TargetTrader[]> {
         return await this.targetsService.findAll();
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get(":id")
     async findById(@Param("id", ParseObjectIdPipe) id: string): Promise<TargetTrader> {
         return await this.targetsService.findById(id);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @AllowedRoles("OPERATOR", "ADMIN", "bot")
     @Post()
     async create(
         @Body(new ZodValidationPipe(AddTargetInputSchema)) dto: AddTargetInput
@@ -35,7 +35,7 @@ export class TargetsController {
         return await this.targetsService.create(dto);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Patch(":id")
     async update(
         @Param("id", ParseObjectIdPipe) id: string,
@@ -44,7 +44,7 @@ export class TargetsController {
         return await this.targetsService.update(id, dto);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Delete(":id")
     async delete(@Param("id", ParseObjectIdPipe) id: string): Promise<{ deleted: boolean }> {
         const deleted = await this.targetsService.delete(id);

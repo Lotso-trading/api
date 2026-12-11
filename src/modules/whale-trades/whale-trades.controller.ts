@@ -34,7 +34,7 @@ export class WhaleTradesController {
         return await this.whaleTradesService.recordWhaleTrade(dto);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @AllowedRoles("OPERATOR", "ADMIN", "bot")
     @Get("unresolved-markets")
     async getUnresolvedMarkets(
         @Query(new ZodValidationPipe(UnresolvedMarketsQuerySchema)) query: UnresolvedMarketsQuery

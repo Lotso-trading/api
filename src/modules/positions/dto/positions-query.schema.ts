@@ -29,3 +29,11 @@ export const RedeemPositionBodySchema = z.object({
         .regex(/^[a-zA-Z0-9_-]+$/, "Format de hash de transaction invalide"),
 });
 export type RedeemPositionBody = z.infer<typeof RedeemPositionBodySchema>;
+
+export const OptionalIsDryRunQuerySchema = z
+    .union([
+        z.literal("true").transform(() => true),
+        z.literal("false").transform(() => false),
+        z.boolean(),
+    ])
+    .optional();

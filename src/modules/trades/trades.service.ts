@@ -1,10 +1,13 @@
 import type { ExecutedTrade, TradesQuery } from "@lotso-trading/shared";
-import { Injectable, Optional } from "@nestjs/common";
+import { Inject, Injectable, type OnModuleInit, Optional } from "@nestjs/common";
+import { ModuleRef } from "@nestjs/core";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { PolymarketMetadataService } from "../../common/services/polymarket-metadata.service.ts";
+import { WEB_NOTIFICATIONS_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import {
     buildDryRunFilter,
+    matchesActiveExecutionMode,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
 import {
@@ -21,6 +24,7 @@ import {
 } from "../../database/schemas/whale-trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { PositionsService } from "../positions/positions.service.ts";
+import type { WebNotificationsService } from "../web-notifications/web-notifications.service.ts";
 
 const ALLOWED_SORT_FIELDS: Record<TradesQuery["sortBy"], string> = {
     executedAt: "executedAt",
@@ -31,7 +35,9 @@ const ALLOWED_SORT_FIELDS: Record<TradesQuery["sortBy"], string> = {
 };
 
 @Injectable()
-export class TradesService {
+export class TradesService implements OnModuleInit {
+    private moduleRefResolved = false;
+
     constructor(
         @InjectModel(TradeModel.name)
         private readonly tradeModel: Model<TradeDocument>,
@@ -46,8 +52,34 @@ export class TradesService {
         @InjectModel(WhaleTradeModel.name)
         private readonly whaleTradeModel?: Model<WhaleTradeDocument>,
         @Optional()
-        private readonly metadataService?: PolymarketMetadataService
+        private readonly metadataService?: PolymarketMetadataService,
+        @Optional()
+        @Inject(WEB_NOTIFICATIONS_SERVICE_TOKEN)
+        private webNotificationsService?: Pick<WebNotificationsService, "notifyTradeEvent">,
+        @Optional()
+        @Inject(ModuleRef)
+        private readonly moduleRef?: ModuleRef
     ) {}
+
+    onModuleInit(): void {
+        this.resolveWebNotificationsService();
+    }
+
+    private resolveWebNotificationsService():
+        | Pick<WebNotificationsService, "notifyTradeEvent">
+        | undefined {
+        if (!this.webNotificationsService && !this.moduleRefResolved && this.moduleRef) {
+            this.moduleRefResolved = true;
+            try {
+                this.webNotificationsService = this.moduleRef.get<
+                    Pick<WebNotificationsService, "notifyTradeEvent">
+                >(WEB_NOTIFICATIONS_SERVICE_TOKEN, { strict: false });
+            } catch {
+                // WebNotificationsModule non monté dans ce contexte
+            }
+        }
+        return this.webNotificationsService;
+    }
 
     async findAll(query: TradesQuery): Promise<{
         items: ExecutedTrade[];
@@ -225,6 +257,7 @@ export class TradesService {
 
         const saved = await created.save();
         const result = this.mapToExecutedTrade(saved.toObject());
+        const matchesActiveMode = matchesActiveExecutionMode(result.isDryRun, this.eventsGateway);
 
         // Si le trade a été rempli (FILLED), mettre à jour la position et les stats de la cible
         if (trade.status === "FILLED") {
@@ -243,18 +276,34 @@ export class TradesService {
                 await this.positionsService.recordSell(trade);
             }
 
-            await this.targetModel.findOneAndUpdate(
-                { address: trade.targetAddress.toLowerCase() },
-                {
-                    $inc: {
-                        "stats.totalCopiedTrades": 1,
-                        "stats.totalCopiedVolumeUsdc": trade.costUsdc,
-                    },
-                }
-            );
+            if (matchesActiveMode) {
+                await this.targetModel.findOneAndUpdate(
+                    { address: trade.targetAddress.toLowerCase() },
+                    {
+                        $inc: {
+                            "stats.totalCopiedTrades": 1,
+                            "stats.totalCopiedVolumeUsdc": trade.costUsdc,
+                        },
+                    }
+                );
+            }
         }
 
-        this.eventsGateway.broadcast("trade:created", result);
+        if (matchesActiveMode) {
+            this.eventsGateway.broadcast("trade:created", result);
+        }
+
+        const webNotif = this.resolveWebNotificationsService();
+        if (webNotif && typeof webNotif.notifyTradeEvent === "function") {
+            try {
+                void Promise.resolve(webNotif.notifyTradeEvent(result)).catch((err: unknown) => {
+                    console.warn("[TradesService] Notification web asynchrone ignorée:", err);
+                });
+            } catch (err: unknown) {
+                console.warn("[TradesService] Notification web asynchrone ignorée:", err);
+            }
+        }
+
         return result;
     }
 
