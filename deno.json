@@ -4,16 +4,16 @@
     "build": "11",
     "exports": "./src/main.ts",
     "imports": {
-        "@lotso-trading/shared": "npm:@lotso-trading/shared@1.2.0",
+        "@lotso-trading/shared": "npm:@lotso-trading/shared@1.2.1",
         "@nestjs/common": "npm:@nestjs/common@^12.6.3",
         "@nestjs/core": "npm:@nestjs/core@^12.6.3",
         "@nestjs/platform-fastify": "npm:@nestjs/platform-fastify@^12.6.3",
         "@nestjs/mongoose": "npm:@nestjs/mongoose@^12.0.2",
-        "mongoose": "npm:mongoose@^9.13.3",
+        "mongoose": "npm:mongoose@^9.13.4",
         "reflect-metadata": "npm:reflect-metadata@^0.2.2",
         "rxjs": "npm:rxjs@^7.8.2",
         "zod": "npm:zod@^4.6.7",
-        "ws": "npm:ws@^8.23.1"
+        "ws": "npm:ws@^8.23.2"
     },
     "compilerOptions": {
         "strict": true,
