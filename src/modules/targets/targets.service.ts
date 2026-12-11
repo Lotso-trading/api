@@ -1,21 +1,48 @@
-import type {
-    AddTargetInput,
-    SizingMode,
-    TargetTrader,
-    UpdateTargetInput,
+import {
+    type AddTargetInput,
+    DEFAULT_TARGET_NOTIFICATION_CONFIG,
+    type MinTradeBehavior,
+    type SellExitStrategy,
+    type SizingMode,
+    type TargetNotificationConfig,
+    type TargetTrader,
+    type UpdateTargetInput,
 } from "@lotso-trading/shared";
-import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
+import {
+    BadRequestException,
+    Inject,
+    Injectable,
+    NotFoundException,
+    Optional,
+} from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import { LOGS_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
+import {
+    decryptSecret,
+    deriveEncryptionKey,
+    encryptSecret,
+} from "../../common/utils/crypto-secrets.util.ts";
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import {
     buildDryRunFilter,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
+import { normalizePemString } from "../../common/utils/jwt.util.ts";
 import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
+import { getAuthConfig } from "../../config/env.config.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
+import type { CreateSystemLogInput, LogsService } from "../logs/logs.service.ts";
+
+export const TARGETS_ENCRYPTION_OPTIONS = "TARGETS_ENCRYPTION_OPTIONS";
+
+export interface TargetsEncryptionOptions {
+    readonly configEncryptionKey?: string;
+    readonly jwtPrivateKey?: string;
+    readonly encryptionKeyBytes?: Uint8Array;
+}
 
 interface AggregatedTargetStats {
     realizedPnlUsdc: number;
@@ -28,23 +55,92 @@ const NULLABLE_TARGET_FIELDS = [
     "proxyAddress",
     "maxUsdcPerTrade",
     "sizingModeOverride",
+    "balancePercentPerTrade",
     "fixedAmountUsdc",
+    "whaleProportionPercent",
+    "maxSlippagePercent",
+    "rejectWhenOrderbookUnavailable",
     "maxExposureUsdc",
+    "minTradeSizeUsdc",
+    "minTradeBehavior",
     "minWhaleTradeUsdc",
+    "buyCooldownSeconds",
+    "allowMarketAccumulation",
     "copySellOrders",
+    "sellExitStrategy",
+    "sellExitPercent",
+    "autoRedeemEnabled",
     "minPrice",
     "maxPrice",
 ] as const;
 
+const NOTIFICATION_BOOLEAN_FIELDS = [
+    "webEnabled",
+    "discordEnabled",
+    "notifyOnBuy",
+    "notifyOnSell",
+    "notifyOnReject",
+    "notifyOnClose",
+] as const;
+
 @Injectable()
 export class TargetsService {
+    private encryptionKeyPromise: Promise<Uint8Array> | null = null;
+
     constructor(
         @InjectModel(TargetModel.name)
         private readonly targetModel: Model<TargetDocument>,
         @InjectModel(PositionModel.name)
         private readonly positionModel: Model<PositionDocument>,
-        private readonly eventsGateway: EventsGateway
+        private readonly eventsGateway: EventsGateway,
+        @Optional()
+        @Inject(LOGS_SERVICE_TOKEN)
+        private readonly logsService?: Pick<LogsService, "record">,
+        @Optional()
+        @Inject(TARGETS_ENCRYPTION_OPTIONS)
+        private readonly encryptionOptions?: TargetsEncryptionOptions
     ) {}
+
+    private getEncryptionKey(): Promise<Uint8Array> {
+        if (this.encryptionOptions?.encryptionKeyBytes) {
+            return Promise.resolve(this.encryptionOptions.encryptionKeyBytes);
+        }
+        if (!this.encryptionKeyPromise) {
+            const explicitKey =
+                this.encryptionOptions?.configEncryptionKey?.trim() ||
+                Deno.env.get("CONFIG_ENCRYPTION_KEY")?.trim() ||
+                undefined;
+            let jwtPrivateKeyPem = normalizePemString(
+                this.encryptionOptions?.jwtPrivateKey ?? Deno.env.get("JWT_PRIVATE_KEY") ?? ""
+            );
+            if (!explicitKey && !jwtPrivateKeyPem) {
+                try {
+                    jwtPrivateKeyPem = getAuthConfig().jwtPrivateKey;
+                } catch {
+                    jwtPrivateKeyPem = "";
+                }
+            }
+            this.encryptionKeyPromise = deriveEncryptionKey(explicitKey, jwtPrivateKeyPem).catch(
+                (err) => {
+                    this.encryptionKeyPromise = null;
+                    throw err;
+                }
+            );
+        }
+        return this.encryptionKeyPromise;
+    }
+
+    private async safeRecordLog(input: CreateSystemLogInput): Promise<void> {
+        if (!this.logsService) return;
+        try {
+            await this.logsService.record(input);
+        } catch (err: unknown) {
+            console.warn(
+                "[TargetsService] Échec d'enregistrement dans LogsService:",
+                err instanceof Error ? err.message : String(err)
+            );
+        }
+    }
 
     private async getTargetsStatsAggregated(): Promise<Map<string, AggregatedTargetStats>> {
         const statsMap = new Map<string, AggregatedTargetStats>();
@@ -98,6 +194,103 @@ export class TargetsService {
         );
     }
 
+    /**
+     * Retourne toutes les baleines cibles pour le runtime bot avec les webhooks Discord dédiés déchiffrés.
+     */
+    async findAllForBot(): Promise<TargetTrader[]> {
+        const [docs, statsMap] = await Promise.all([
+            this.targetModel.find().lean().exec(),
+            this.getTargetsStatsAggregated(),
+        ]);
+
+        return await this.decryptTargetsWithStats(
+            docs as unknown as Array<Record<string, unknown>>,
+            statsMap
+        );
+    }
+
+    /**
+     * Retourne une baleine cible par adresse avec son webhook Discord dédié déchiffré pour le runtime notifications/bot.
+     */
+    async findByAddressForBot(address: string): Promise<TargetTrader | null> {
+        const doc = await this.targetModel
+            .findOne({ address: address.toLowerCase() })
+            .lean()
+            .exec();
+        if (!doc) return null;
+
+        const statsMap = await this.getTargetsStatsAggregated();
+        const [mapped] = await this.decryptTargetsWithStats(
+            [doc as unknown as Record<string, unknown>],
+            statsMap
+        );
+        return mapped ?? null;
+    }
+
+    private async decryptTargetsWithStats(
+        docs: Array<Record<string, unknown>>,
+        statsMap: Map<string, AggregatedTargetStats>
+    ): Promise<TargetTrader[]> {
+        const hasAnyEncryptedWebhook = docs.some((doc) =>
+            Boolean(this.extractEncryptedWebhook(doc))
+        );
+
+        let keyBytes: Uint8Array | null = null;
+        let keyUnavailable = false;
+        if (hasAnyEncryptedWebhook) {
+            try {
+                keyBytes = await this.getEncryptionKey();
+            } catch {
+                keyUnavailable = true;
+                console.warn(
+                    "[TargetsService] Clé de déchiffrement indisponible pour les webhooks Discord baleines."
+                );
+                await this.safeRecordLog({
+                    level: "ERROR",
+                    source: "API",
+                    category: "TARGET_WEBHOOK_DECRYPT_FAILED",
+                    message:
+                        "Impossible de dériver la clé de déchiffrement pour les webhooks Discord des baleines.",
+                });
+            }
+        }
+
+        const results: TargetTrader[] = [];
+        for (const rawDoc of docs) {
+            const cipher = this.extractEncryptedWebhook(rawDoc);
+            let decryptedWebhookUrl: string | undefined;
+
+            if (cipher && !keyUnavailable && keyBytes) {
+                try {
+                    decryptedWebhookUrl = decryptSecret(cipher, keyBytes);
+                } catch {
+                    const address = String(rawDoc.address ?? "");
+                    console.warn(
+                        `[TargetsService] Échec de déchiffrement du webhook Discord pour la cible ${address}`
+                    );
+                    await this.safeRecordLog({
+                        level: "WARN",
+                        source: "API",
+                        category: "TARGET_WEBHOOK_DECRYPT_FAILED",
+                        message:
+                            "Impossible de déchiffrer le webhook Discord dédié d'une baleine cible (clé modifiée ou donnée altérée).",
+                        ...(address ? { targetAddress: address } : {}),
+                    });
+                }
+            }
+
+            results.push(
+                this.mapToTrader(
+                    rawDoc,
+                    statsMap.get(String(rawDoc.address).toLowerCase()),
+                    decryptedWebhookUrl
+                )
+            );
+        }
+
+        return results;
+    }
+
     async findById(id: string): Promise<TargetTrader> {
         const doc = await findByIdOrThrow(
             this.targetModel,
@@ -124,6 +317,31 @@ export class TargetsService {
             throw new BadRequestException(`Une cible avec l'adresse ${dto.address} existe déjà`);
         }
 
+        const notifInput = dto.notifications;
+        const rawWebhook =
+            typeof notifInput?.discordWebhookUrl === "string"
+                ? notifInput.discordWebhookUrl.trim()
+                : "";
+        let discordWebhookUrlEncrypted: string | undefined;
+        if (rawWebhook.length > 0) {
+            const keyBytes = await this.getEncryptionKey();
+            discordWebhookUrlEncrypted = encryptSecret(rawWebhook, keyBytes);
+        }
+
+        const notificationsDoc = {
+            webEnabled: notifInput?.webEnabled ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.webEnabled,
+            discordEnabled:
+                notifInput?.discordEnabled ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.discordEnabled,
+            notifyOnBuy: notifInput?.notifyOnBuy ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnBuy,
+            notifyOnSell:
+                notifInput?.notifyOnSell ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnSell,
+            notifyOnReject:
+                notifInput?.notifyOnReject ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnReject,
+            notifyOnClose:
+                notifInput?.notifyOnClose ?? DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnClose,
+            ...(discordWebhookUrlEncrypted ? { discordWebhookUrlEncrypted } : {}),
+        };
+
         const created = new this.targetModel({
             address: dto.address.toLowerCase(),
             proxyAddress: dto.proxyAddress?.toLowerCase(),
@@ -133,12 +351,25 @@ export class TargetsService {
             maxUsdcPerTrade: dto.maxUsdcPerTrade,
             weightMultiplier: dto.weightMultiplier,
             sizingModeOverride: dto.sizingModeOverride,
+            balancePercentPerTrade: dto.balancePercentPerTrade,
             fixedAmountUsdc: dto.fixedAmountUsdc,
+            whaleProportionPercent: dto.whaleProportionPercent,
+            maxSlippagePercent: dto.maxSlippagePercent,
+            rejectWhenOrderbookUnavailable: dto.rejectWhenOrderbookUnavailable,
             maxExposureUsdc: dto.maxExposureUsdc,
+            minTradeSizeUsdc: dto.minTradeSizeUsdc,
+            minTradeBehavior: dto.minTradeBehavior,
             minWhaleTradeUsdc: dto.minWhaleTradeUsdc,
+            buyCooldownSeconds: dto.buyCooldownSeconds,
+            allowMarketAccumulation: dto.allowMarketAccumulation,
             copySellOrders: dto.copySellOrders,
+            sellExitStrategy: dto.sellExitStrategy,
+            sellExitPercent: dto.sellExitPercent,
+            autoRedeemEnabled: dto.autoRedeemEnabled,
             minPrice: dto.minPrice,
             maxPrice: dto.maxPrice,
+            simulationMode: Boolean(dto.simulationMode),
+            notifications: notificationsDoc,
             stats: {
                 totalCopiedTrades: 0,
                 totalCopiedVolumeUsdc: 0,
@@ -161,6 +392,9 @@ export class TargetsService {
             ...(dto.weightMultiplier !== undefined && {
                 weightMultiplier: dto.weightMultiplier,
             }),
+            ...(dto.simulationMode !== undefined && {
+                simulationMode: dto.simulationMode,
+            }),
         };
         const unsetFields: Record<string, string> = {};
 
@@ -174,6 +408,30 @@ export class TargetsService {
             }
         }
 
+        if (dto.notifications === null) {
+            unsetFields.notifications = "";
+        } else if (dto.notifications !== undefined) {
+            for (const field of NOTIFICATION_BOOLEAN_FIELDS) {
+                const val = dto.notifications[field];
+                if (typeof val === "boolean") {
+                    setFields[`notifications.${field}`] = val;
+                }
+            }
+            const rawWebhook = dto.notifications.discordWebhookUrl;
+            if (rawWebhook === null) {
+                unsetFields["notifications.discordWebhookUrlEncrypted"] = "";
+            } else if (typeof rawWebhook === "string") {
+                const trimmed = rawWebhook.trim();
+                if (trimmed.length > 0) {
+                    const keyBytes = await this.getEncryptionKey();
+                    setFields["notifications.discordWebhookUrlEncrypted"] = encryptSecret(
+                        trimmed,
+                        keyBytes
+                    );
+                }
+            }
+        }
+
         const updateOp: Record<string, unknown> = {};
         if (Object.keys(setFields).length > 0) {
             updateOp.$set = setFields;
@@ -182,10 +440,17 @@ export class TargetsService {
             updateOp.$unset = unsetFields;
         }
 
-        const updated = await this.targetModel
-            .findByIdAndUpdate(id, updateOp, { returnDocument: "after" })
-            .lean()
-            .exec();
+        const updated =
+            Object.keys(updateOp).length === 0 && typeof this.targetModel.findById === "function"
+                ? await findByIdOrThrow(
+                      this.targetModel,
+                      id,
+                      `Baleine cible introuvable avec l'ID ${id}`
+                  )
+                : await this.targetModel
+                      .findByIdAndUpdate(id, updateOp, { returnDocument: "after" })
+                      .lean()
+                      .exec();
 
         if (!updated) {
             throw new NotFoundException(`Baleine cible introuvable avec l'ID ${id}`);
@@ -209,7 +474,20 @@ export class TargetsService {
         return true;
     }
 
-    private mapToTrader(rawDoc: unknown, aggregatedStats?: AggregatedTargetStats): TargetTrader {
+    private extractEncryptedWebhook(doc: Record<string, unknown>): string | undefined {
+        const rawNotif =
+            doc.notifications && typeof doc.notifications === "object"
+                ? (doc.notifications as Record<string, unknown>)
+                : undefined;
+        const cipher = rawNotif?.discordWebhookUrlEncrypted;
+        return typeof cipher === "string" && cipher.trim().length > 0 ? cipher.trim() : undefined;
+    }
+
+    private mapToTrader(
+        rawDoc: unknown,
+        aggregatedStats?: AggregatedTargetStats,
+        decryptedWebhookUrl?: string
+    ): TargetTrader {
         const doc = rawDoc as Record<string, unknown>;
         const baseStats = (doc.stats as TargetTrader["stats"]) || {
             totalCopiedTrades: 0,
@@ -233,6 +511,43 @@ export class TargetsService {
 
         const readOptionalNumber = (value: unknown): number | undefined =>
             value !== undefined && value !== null ? Number(value) : undefined;
+        const readOptionalBoolean = (value: unknown): boolean | undefined =>
+            typeof value === "boolean" ? value : undefined;
+
+        const rawNotif =
+            doc.notifications && typeof doc.notifications === "object"
+                ? (doc.notifications as Record<string, unknown>)
+                : undefined;
+        const encryptedWebhook = this.extractEncryptedWebhook(doc);
+
+        const notifications: TargetNotificationConfig = {
+            webEnabled:
+                typeof rawNotif?.webEnabled === "boolean"
+                    ? rawNotif.webEnabled
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.webEnabled,
+            discordEnabled:
+                typeof rawNotif?.discordEnabled === "boolean"
+                    ? rawNotif.discordEnabled
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.discordEnabled,
+            notifyOnBuy:
+                typeof rawNotif?.notifyOnBuy === "boolean"
+                    ? rawNotif.notifyOnBuy
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnBuy,
+            notifyOnSell:
+                typeof rawNotif?.notifyOnSell === "boolean"
+                    ? rawNotif.notifyOnSell
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnSell,
+            notifyOnReject:
+                typeof rawNotif?.notifyOnReject === "boolean"
+                    ? rawNotif.notifyOnReject
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnReject,
+            notifyOnClose:
+                typeof rawNotif?.notifyOnClose === "boolean"
+                    ? rawNotif.notifyOnClose
+                    : DEFAULT_TARGET_NOTIFICATION_CONFIG.notifyOnClose,
+            hasCustomDiscordWebhook: Boolean(encryptedWebhook),
+            ...(decryptedWebhookUrl ? { discordWebhookUrl: decryptedWebhookUrl } : {}),
+        };
 
         return {
             id: String(doc._id ?? doc.id),
@@ -246,13 +561,29 @@ export class TargetsService {
             sizingModeOverride: doc.sizingModeOverride
                 ? (String(doc.sizingModeOverride) as SizingMode)
                 : undefined,
+            balancePercentPerTrade: readOptionalNumber(doc.balancePercentPerTrade),
             fixedAmountUsdc: readOptionalNumber(doc.fixedAmountUsdc),
+            whaleProportionPercent: readOptionalNumber(doc.whaleProportionPercent),
+            maxSlippagePercent: readOptionalNumber(doc.maxSlippagePercent),
+            rejectWhenOrderbookUnavailable: readOptionalBoolean(doc.rejectWhenOrderbookUnavailable),
             maxExposureUsdc: readOptionalNumber(doc.maxExposureUsdc),
+            minTradeSizeUsdc: readOptionalNumber(doc.minTradeSizeUsdc),
+            minTradeBehavior: doc.minTradeBehavior
+                ? (String(doc.minTradeBehavior) as MinTradeBehavior)
+                : undefined,
             minWhaleTradeUsdc: readOptionalNumber(doc.minWhaleTradeUsdc),
-            copySellOrders:
-                typeof doc.copySellOrders === "boolean" ? doc.copySellOrders : undefined,
+            buyCooldownSeconds: readOptionalNumber(doc.buyCooldownSeconds),
+            allowMarketAccumulation: readOptionalBoolean(doc.allowMarketAccumulation),
+            copySellOrders: readOptionalBoolean(doc.copySellOrders),
+            sellExitStrategy: doc.sellExitStrategy
+                ? (String(doc.sellExitStrategy) as SellExitStrategy)
+                : undefined,
+            sellExitPercent: readOptionalNumber(doc.sellExitPercent),
+            autoRedeemEnabled: readOptionalBoolean(doc.autoRedeemEnabled),
             minPrice: readOptionalNumber(doc.minPrice),
             maxPrice: readOptionalNumber(doc.maxPrice),
+            simulationMode: typeof doc.simulationMode === "boolean" ? doc.simulationMode : false,
+            notifications,
             stats,
             createdAt: doc.createdAt instanceof Date ? doc.createdAt.getTime() : Date.now(),
             updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt.getTime() : Date.now(),

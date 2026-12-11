@@ -1,11 +1,35 @@
+import { type UserRole, UserRoleSchema } from "@lotso-trading/shared";
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+export const DEFAULT_TWO_FACTOR_CHALLENGE_TTL_SECONDS = 300;
 
 export type JwtAsymmetricAlgorithm = "EdDSA" | "ES256";
 
 export interface DashboardJwtPayload {
     sub: string;
+    username: string;
+    userRole: UserRole;
+    sid: string;
+    jti: string;
     role: "dashboard";
+    iat: number;
+    exp: number;
+}
+
+export interface DashboardJwtClaims {
+    sub: string;
+    username: string;
+    userRole: UserRole;
+    sid: string;
+    jti?: string;
+}
+
+export interface TwoFactorChallengePayload {
+    sub: string;
+    username: string;
+    scope: "2fa_challenge";
     iat: number;
     exp: number;
 }
@@ -267,21 +291,13 @@ export async function constantTimeEquals(a: string, b: string): Promise<boolean>
     return diff === 0;
 }
 
-export async function signDashboardJwt(
+async function signJwtPayload(
     keyPair: LoadedJwtKeyPair,
-    ttlSeconds: number,
-    nowSec = Math.floor(Date.now() / 1000)
-): Promise<{ token: string; expiresAt: number }> {
+    payloadObj: Record<string, unknown>
+): Promise<string> {
     const header = toBase64Url(
         textEncoder.encode(JSON.stringify({ alg: keyPair.algorithm, typ: "JWT", kid: keyPair.kid }))
     );
-    const exp = nowSec + ttlSeconds;
-    const payloadObj: DashboardJwtPayload = {
-        sub: "dashboard",
-        role: "dashboard",
-        iat: nowSec,
-        exp,
-    };
     const payload = toBase64Url(textEncoder.encode(JSON.stringify(payloadObj)));
     const signingInput = `${header}.${payload}`;
     const sigBuffer = await crypto.subtle.sign(
@@ -290,17 +306,13 @@ export async function signDashboardJwt(
         textEncoder.encode(signingInput)
     );
     const signature = toBase64Url(new Uint8Array(sigBuffer));
-    return {
-        token: `${signingInput}.${signature}`,
-        expiresAt: exp * 1000,
-    };
+    return `${signingInput}.${signature}`;
 }
 
-export async function verifyDashboardJwt(
+async function verifyJwtEnvelope(
     token: string,
-    verifier: LoadedJwtVerifier,
-    nowSec = Math.floor(Date.now() / 1000)
-): Promise<DashboardJwtPayload | null> {
+    verifier: LoadedJwtVerifier
+): Promise<Record<string, unknown> | null> {
     if (!token) return null;
     const parts = token.split(".");
     if (parts.length !== 3) return null;
@@ -335,32 +347,163 @@ export async function verifyDashboardJwt(
         );
         if (!validSig) return null;
 
-        const payload = JSON.parse(
-            textDecoder.decode(payloadBytes)
-        ) as Partial<DashboardJwtPayload>;
-        if (
-            payload.role !== "dashboard" ||
-            typeof payload.sub !== "string" ||
-            !payload.sub ||
-            typeof payload.exp !== "number" ||
-            typeof payload.iat !== "number"
-        ) {
+        const payload = JSON.parse(textDecoder.decode(payloadBytes));
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
             return null;
         }
-
-        if (payload.exp <= nowSec) {
-            return null;
-        }
-
-        return {
-            sub: payload.sub,
-            role: payload.role,
-            iat: payload.iat,
-            exp: payload.exp,
-        };
+        return payload as Record<string, unknown>;
     } catch {
         return null;
     }
+}
+
+export async function signDashboardJwt(
+    keyPair: LoadedJwtKeyPair,
+    ttlSeconds: number,
+    claims: DashboardJwtClaims,
+    nowSec = Math.floor(Date.now() / 1000)
+): Promise<{ token: string; expiresAt: number; jti: string }> {
+    const sub = claims.sub.trim();
+    const username = claims.username.trim();
+    const sid = claims.sid.trim();
+    const jti = claims.jti?.trim() || crypto.randomUUID();
+    if (!sub || !username || !sid || !UserRoleSchema.safeParse(claims.userRole).success) {
+        throw new Error("[JWT] Claims utilisateur invalides pour signer le jeton dashboard.");
+    }
+
+    const exp = nowSec + ttlSeconds;
+    const payloadObj: DashboardJwtPayload = {
+        sub,
+        username,
+        userRole: claims.userRole,
+        sid,
+        jti,
+        role: "dashboard",
+        iat: nowSec,
+        exp,
+    };
+
+    const token = await signJwtPayload(keyPair, payloadObj as unknown as Record<string, unknown>);
+    return {
+        token,
+        expiresAt: exp * 1000,
+        jti,
+    };
+}
+
+export async function verifyDashboardJwt(
+    token: string,
+    verifier: LoadedJwtVerifier,
+    nowSec = Math.floor(Date.now() / 1000)
+): Promise<DashboardJwtPayload | null> {
+    const payload = await verifyJwtEnvelope(token, verifier);
+    if (!payload) return null;
+
+    // Rejette explicitement tout jeton de portée différente (ex: challenge 2FA)
+    if (payload.scope !== undefined) {
+        return null;
+    }
+
+    const roleResult = UserRoleSchema.safeParse(payload.userRole);
+    if (
+        payload.role !== "dashboard" ||
+        !roleResult.success ||
+        typeof payload.sub !== "string" ||
+        !payload.sub.trim() ||
+        typeof payload.username !== "string" ||
+        !payload.username.trim() ||
+        typeof payload.sid !== "string" ||
+        !payload.sid.trim() ||
+        typeof payload.jti !== "string" ||
+        !payload.jti.trim() ||
+        typeof payload.exp !== "number" ||
+        !Number.isFinite(payload.exp) ||
+        typeof payload.iat !== "number" ||
+        !Number.isFinite(payload.iat)
+    ) {
+        return null;
+    }
+
+    if (payload.exp <= nowSec) {
+        return null;
+    }
+
+    return {
+        sub: payload.sub.trim(),
+        username: payload.username.trim(),
+        userRole: roleResult.data,
+        sid: payload.sid.trim(),
+        jti: payload.jti.trim(),
+        role: "dashboard",
+        iat: payload.iat,
+        exp: payload.exp,
+    };
+}
+
+export async function signTwoFactorChallengeJwt(
+    keyPair: LoadedJwtKeyPair,
+    userId: string,
+    username: string,
+    ttlSeconds = DEFAULT_TWO_FACTOR_CHALLENGE_TTL_SECONDS,
+    nowSec = Math.floor(Date.now() / 1000)
+): Promise<{ token: string; expiresAt: number }> {
+    const sub = userId.trim();
+    const cleanUsername = username.trim();
+    if (!sub || !cleanUsername) {
+        throw new Error("[JWT] Identifiant et nom d'utilisateur requis pour le challenge 2FA.");
+    }
+
+    const exp = nowSec + ttlSeconds;
+    const payloadObj: TwoFactorChallengePayload = {
+        sub,
+        username: cleanUsername,
+        scope: "2fa_challenge",
+        iat: nowSec,
+        exp,
+    };
+    const token = await signJwtPayload(keyPair, payloadObj as unknown as Record<string, unknown>);
+    return {
+        token,
+        expiresAt: exp * 1000,
+    };
+}
+
+export async function verifyTwoFactorChallengeJwt(
+    token: string,
+    verifier: LoadedJwtVerifier,
+    nowSec = Math.floor(Date.now() / 1000)
+): Promise<TwoFactorChallengePayload | null> {
+    const payload = await verifyJwtEnvelope(token, verifier);
+    if (!payload) return null;
+
+    if (
+        payload.scope !== "2fa_challenge" ||
+        payload.role !== undefined ||
+        payload.sid !== undefined ||
+        payload.userRole !== undefined ||
+        typeof payload.sub !== "string" ||
+        !payload.sub.trim() ||
+        typeof payload.username !== "string" ||
+        !payload.username.trim() ||
+        typeof payload.exp !== "number" ||
+        !Number.isFinite(payload.exp) ||
+        typeof payload.iat !== "number" ||
+        !Number.isFinite(payload.iat)
+    ) {
+        return null;
+    }
+
+    if (payload.exp <= nowSec) {
+        return null;
+    }
+
+    return {
+        sub: payload.sub.trim(),
+        username: payload.username.trim(),
+        scope: "2fa_challenge",
+        iat: payload.iat,
+        exp: payload.exp,
+    };
 }
 
 export function extractBearerToken(authorizationHeader?: string): string | null {

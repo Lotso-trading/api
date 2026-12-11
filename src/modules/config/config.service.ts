@@ -6,7 +6,7 @@ import {
     type SizingMode,
     type UpdateRiskConfigInput,
 } from "@lotso-trading/shared";
-import { BadRequestException, Injectable } from "@nestjs/common";
+import { BadRequestException, Injectable, type OnModuleInit } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
 import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
@@ -37,6 +37,7 @@ const EDITABLE_CONFIG_FIELDS = [
     "sellExitStrategy",
     "sellExitPercent",
     "autoRedeemEnabled",
+    "dryRun",
     "simulatedBalanceUsdc",
     "maxAllocatedCapitalUsdc",
     "profitReinvestmentPercent",
@@ -44,8 +45,9 @@ const EDITABLE_CONFIG_FIELDS = [
 ] as const;
 
 @Injectable()
-export class BotConfigService {
+export class BotConfigService implements OnModuleInit {
     private isBotOnlineState = false;
+    private configuredDryRun: boolean | null = null;
     private botRuntimeDryRun: boolean | null = null;
 
     constructor(
@@ -74,6 +76,13 @@ export class BotConfigService {
         });
     }
 
+    async onModuleInit(): Promise<void> {
+        if (typeof this.configModel?.findOne !== "function") {
+            return;
+        }
+        await this.getConfig();
+    }
+
     isBotOnline(): boolean {
         return this.isBotOnlineState || this.eventsGateway.isBotConnected();
     }
@@ -83,10 +92,13 @@ export class BotConfigService {
     }
 
     getEffectiveDryRun(): boolean {
-        const gatewayDryRun = this.eventsGateway.getBotDryRun?.() ?? null;
-        if (this.botRuntimeDryRun !== null) return this.botRuntimeDryRun;
-        if (gatewayDryRun !== null) return gatewayDryRun;
-        return Deno.env.get("DRY_RUN") !== "false";
+        return (
+            this.configuredDryRun ??
+            this.eventsGateway.getConfiguredDryRun?.() ??
+            this.botRuntimeDryRun ??
+            this.eventsGateway.getBotDryRun?.() ??
+            true
+        );
     }
 
     async recordHeartbeat(
@@ -211,7 +223,7 @@ export class BotConfigService {
             autoRedeemEnabled: Boolean(
                 doc?.autoRedeemEnabled ?? DEFAULT_RISK_CONFIG.autoRedeemEnabled
             ),
-            // Mode d'exécution piloté exclusivement par le serveur (.env DRY_RUN / runtime bot)
+            // Mode d'exécution piloté par la configuration persistée en MongoDB (`configs.dryRun`)
             dryRun: this.getEffectiveDryRun(),
             simulatedBalanceUsdc: Number(
                 doc?.simulatedBalanceUsdc ?? DEFAULT_RISK_CONFIG.simulatedBalanceUsdc
@@ -233,10 +245,15 @@ export class BotConfigService {
             const created = new this.configModel({
                 key: "singleton",
                 ...DEFAULT_RISK_CONFIG,
-                dryRun: this.getEffectiveDryRun(),
+                dryRun: DEFAULT_RISK_CONFIG.dryRun,
             });
             const saved = await created.save();
             doc = saved.toObject();
+        }
+
+        if (typeof doc?.dryRun === "boolean") {
+            this.configuredDryRun = doc.dryRun;
+            this.eventsGateway.setConfiguredDryRun?.(doc.dryRun);
         }
 
         return this.mapToRiskConfig(doc as unknown as Record<string, unknown>);
@@ -273,8 +290,27 @@ export class BotConfigService {
                       .exec()
                 : await this.configModel.findOne({ key: "singleton" }).lean().exec();
 
+        const nextConfiguredDryRun =
+            typeof updated?.dryRun === "boolean"
+                ? updated.dryRun
+                : dto.dryRun !== undefined
+                  ? dto.dryRun
+                  : undefined;
+        if (typeof nextConfiguredDryRun === "boolean") {
+            this.configuredDryRun = nextConfiguredDryRun;
+            this.eventsGateway.setConfiguredDryRun?.(nextConfiguredDryRun);
+        }
+
         const result = this.mapToRiskConfig(updated as unknown as Record<string, unknown>);
         this.eventsGateway.broadcast("config:updated", result);
+
+        if (
+            current.dryRun !== result.dryRun &&
+            typeof this.metricsService?.broadcastMetrics === "function"
+        ) {
+            await this.metricsService.broadcastMetrics();
+        }
+
         return result;
     }
 

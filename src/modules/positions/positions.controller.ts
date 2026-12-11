@@ -5,8 +5,9 @@ import {
     type OpenPosition,
     type SyncRequestResponse,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Param, Post, Query } from "@nestjs/common";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { Body, Controller, Get, Param, Post, Query, Req } from "@nestjs/common";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
+import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import {
@@ -15,6 +16,7 @@ import {
     type ClosedSummaryQuery,
     ClosedSummaryQuerySchema,
     ConditionIdParamSchema,
+    OptionalIsDryRunQuerySchema,
     type RedeemPositionBody,
     RedeemPositionBodySchema,
 } from "./dto/positions-query.schema.ts";
@@ -24,13 +26,18 @@ import { PositionsService } from "./positions.service.ts";
 export class PositionsController {
     constructor(private readonly positionsService: PositionsService) {}
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get()
-    async findAll(): Promise<OpenPosition[]> {
-        return await this.positionsService.findAll();
+    async findAll(
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() req?: RequestWithAuth
+    ): Promise<OpenPosition[]> {
+        const canOverride = req?.auth?.role === "bot" || req?.auth?.userRole === "ADMIN";
+        return await this.positionsService.findAll(canOverride ? isDryRun : undefined);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get("closed-summary")
     async getClosedSummary(
         @Query(new ZodValidationPipe(ClosedSummaryQuerySchema)) query: ClosedSummaryQuery
@@ -38,7 +45,7 @@ export class PositionsController {
         return await this.positionsService.getClosedSummary(query.since);
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get("closed")
     async findClosed(
         @Query(new ZodValidationPipe(ClosedPositionsOptionalQuerySchema))
@@ -70,19 +77,23 @@ export class PositionsController {
         return await this.positionsService.findClosed();
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @AllowedRoles("OPERATOR", "ADMIN", "bot")
     @Get("unredeemed")
-    async findUnredeemed(): Promise<OpenPosition[]> {
-        return await this.positionsService.findUnredeemedWinningPositions();
+    async findUnredeemed(
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
+    ): Promise<OpenPosition[]> {
+        return await this.positionsService.findUnredeemedWinningPositions(isDryRun);
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("sync-request")
     requestSync(): SyncRequestResponse {
         return this.positionsService.requestPositionSync();
     }
 
-    @AllowedRoles("dashboard")
+    @AllowedRoles("OPERATOR", "ADMIN")
     @Post("settle")
     settle(): SyncRequestResponse {
         return this.positionsService.requestPositionSync();
@@ -92,21 +103,31 @@ export class PositionsController {
     @Post(":conditionId/close")
     async closePosition(
         @Param("conditionId", new ZodValidationPipe(ConditionIdParamSchema)) conditionId: string,
-        @Body(new ZodValidationPipe(ClosePositionInputSchema)) dto: ClosePositionInput
+        @Body(new ZodValidationPipe(ClosePositionInputSchema)) dto: ClosePositionInput,
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
     ): Promise<OpenPosition | null> {
-        return await this.positionsService.closePosition(conditionId, dto);
+        return await this.positionsService.closePosition(conditionId, dto, isDryRun);
     }
 
     @AllowedRoles("bot")
     @Post(":conditionId/redeem")
     async recordRedeem(
         @Param("conditionId", new ZodValidationPipe(ConditionIdParamSchema)) conditionId: string,
-        @Body(new ZodValidationPipe(RedeemPositionBodySchema)) body: RedeemPositionBody
+        @Body(new ZodValidationPipe(RedeemPositionBodySchema)) body: RedeemPositionBody,
+        @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
+        isDryRun?: boolean,
+        @Req() _req?: RequestWithAuth
     ): Promise<OpenPosition> {
-        return await this.positionsService.recordPositionRedeemed(conditionId, body.txHash);
+        return await this.positionsService.recordPositionRedeemed(
+            conditionId,
+            body.txHash,
+            isDryRun
+        );
     }
 
-    @AllowedRoles("dashboard", "bot")
+    @Public()
     @Get(":id")
     async findById(@Param("id", ParseObjectIdPipe) id: string): Promise<OpenPosition> {
         return await this.positionsService.findById(id);
