@@ -1,3 +1,32 @@
+## [1.2.0](https://github.com/Lotso-trading/api/compare/v1.1.0...v1.2.0) (2026-12-11)
+
+### ✨ Features
+
+* **api:** add AES-256-GCM secrets encryption, scrypt hashing, TOTP 2FA and log sanitizer ([e468cab](https://github.com/Lotso-trading/api/commit/e468cab09289ff60c5262992bc6b1ee7751d9c56))
+* **api:** add multi-user RBAC, setup wizard, 2FA TOTP and revocable sessions ([65ac627](https://github.com/Lotso-trading/api/commit/65ac627f1342e772027e21d3f24f6fa2dafeb396))
+* **api:** add V2 MongoDB schemas and global LogsModule with secret sanitization ([d048957](https://github.com/Lotso-trading/api/commit/d04895748db836498e9b57ce16b5797addace61a))
+* **api:** add web notifications, daily PnL summary scheduler and DB-backed Discord webhooks ([134cfff](https://github.com/Lotso-trading/api/commit/134cfff74dcb8c536648569f38f128f661d79ab9))
+* **api:** enforce public read-only views, RBAC REST/WS guards and bot HMAC verification ([00c5b7b](https://github.com/Lotso-trading/api/commit/00c5b7b9b4b44db92b9450cfc34e6130fa4aa3d7))
+* **api:** move dryRun to DB and persist independent per-whale rules and encrypted webhooks ([6464dd0](https://github.com/Lotso-trading/api/commit/6464dd0a7062b3e44767bf8b539a1ae24b0767a1))
+* **api:** move Polymarket, RPC and Discord config to encrypted DB storage ([590111e](https://github.com/Lotso-trading/api/commit/590111e8cd41174decb5eb79cd189fe77160fa04))
+* **whale-trades:** implement market resolution prioritization and deduplication ([8eb1dac](https://github.com/Lotso-trading/api/commit/8eb1dac7e833305778335d8b106a2dae1b368023))
+
+### 🐛 Bug Fixes
+
+* **api:** address final whole-branch review findings ([0452ea2](https://github.com/Lotso-trading/api/commit/0452ea2f2f857007adc16436b2c474d9671e29ef))
+* **api:** reject VIEWER on ConfigController.updateConfig with ADMIN/OPERATOR RBAC ([659498b](https://github.com/Lotso-trading/api/commit/659498bb48cb41fa5dc2fc315c92ab6f29f5f7c8))
+* **api:** resolve AuthService circular DI via ModuleRef and trustProxy IP rate-limit ([728c67c](https://github.com/Lotso-trading/api/commit/728c67c30411147357339f83f0526a685f292339))
+
+### ♻️ Code Refactoring
+
+* **release:** update prepareCmd to handle build versioning in deno.json ([9d849d2](https://github.com/Lotso-trading/api/commit/9d849d28d720947274b4efbf8d74cd1e947a2b32))
+* **vscode:** update Deno testing arguments in settings ([1f2603c](https://github.com/Lotso-trading/api/commit/1f2603cd640b0a4a3fcb6e57231f4e320f012963))
+
+### 📦 Dependencies
+
+* **deps:** update @lotso-trading/shared to v1.2.0 and mongoose to v9.13.3 ([9686684](https://github.com/Lotso-trading/api/commit/9686684c8d5bf1526baf0cbf5f51af7b129959c8))
+* **deps:** update @lotso-trading/shared to v1.2.1 and mongoose to v9.13.4 ([6186052](https://github.com/Lotso-trading/api/commit/6186052eda79165f94bde12019752f922427d279))
+
 ## [1.1.0](https://github.com/Lotso-trading/api/compare/v1.0.0...v1.1.0) (2026-12-06)
 
 ### ✨ Features
