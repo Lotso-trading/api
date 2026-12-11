@@ -232,7 +232,6 @@ Deno.test("EnvConfig - refuse de démarrer si les secrets ou la paire de clés m
         JWT_PRIVATE_KEY: Deno.env.get("JWT_PRIVATE_KEY"),
         JWT_PUBLIC_KEY: Deno.env.get("JWT_PUBLIC_KEY"),
         BOT_INTERNAL_API_KEY: Deno.env.get("BOT_INTERNAL_API_KEY"),
-        DASHBOARD_PASSWORD: Deno.env.get("DASHBOARD_PASSWORD"),
     };
 
     try {

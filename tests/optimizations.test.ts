@@ -378,3 +378,58 @@ Deno.test("WhaleTradesService.syncResolutions (bulkWrite) & TargetsService isola
     assertEquals(capturedTargetAggMatch.status, "CLOSED");
     assertEquals(capturedTargetAggMatch.isDryRun, false);
 });
+
+Deno.test("WhaleTradesService.findUnresolvedMarkets - agrège par marché et effectue une rotation round-robin sans famine", async () => {
+    const aggRows = [
+        {
+            conditionId: "0xfuture2028",
+            outcomeLabel: "Yes",
+            marketSlug: "future-2028",
+            endDate: "2028-01-01T00:00:00Z",
+            minDetectedAt: 1000,
+        },
+        {
+            conditionId: "0xpast2026a",
+            outcomeLabel: "Yes",
+            marketSlug: "past-a",
+            endDate: "2026-12-05T00:00:00Z",
+            minDetectedAt: 2000,
+        },
+        {
+            conditionId: "0xpast2026b",
+            outcomeLabel: "No",
+            marketSlug: "past-b",
+            endDate: "2026-12-06T00:00:00Z",
+            minDetectedAt: 3000,
+        },
+        {
+            conditionId: "0x03111111111111111111111111111100000000000000000000000000",
+            outcomeLabel: "Yes",
+            marketSlug: "parlay-ignored",
+            endDate: "2026-12-04T00:00:00Z",
+            minDetectedAt: 500,
+        },
+    ];
+
+    const mockWhaleModel = {
+        aggregate: () => ({
+            exec: () => Promise.resolve(aggRows),
+        }),
+    };
+
+    const whaleService = new WhaleTradesService(
+        mockWhaleModel as unknown as Model<WhaleTradeDocument>,
+        { broadcast: () => {}, getBotDryRun: () => true } as unknown as EventsGateway
+    );
+
+    // 1er appel (limit=2) : priorise les marchés échus les plus anciens (past2026a, past2026b), exclut le parlay
+    const firstBatch = await whaleService.findUnresolvedMarkets(2);
+    assertEquals(
+        firstBatch.map((m) => m.conditionId),
+        ["0xpast2026a", "0xpast2026b"]
+    );
+
+    // 2e appel (limit=2) : rotation sans famine vers le marché non encore vérifié (future2028) puis reprise
+    const secondBatch = await whaleService.findUnresolvedMarkets(2);
+    assertEquals(secondBatch[0]?.conditionId, "0xfuture2028");
+});
