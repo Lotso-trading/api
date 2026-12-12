@@ -13,6 +13,8 @@
  *   --for-live         Active aussi maxOpenPositions=20 (recommandé sur base neuve / go-live,
  *                      évite le blocage si >20 positions Balthazar ouvertes existent déjà)
  *   --add-tokor        Ajoute ou met à jour `Tokor` en simulationMode=true avec garde-fous
+ *   --add-wales        Ajoute ou met à jour les 3 cibles retenues de Wales.md
+ *                      (`Tokor`, `hqb.prediction`, `russell110320`) en simulationMode=true
  *   --skip-spam-purge  Ne purge pas les rejets spam de la collection `trades`
  *   --purge-all-spam   Purge tous les rejets spam sans conserver les dernières 24h
  */
@@ -24,6 +26,7 @@ export interface TuneSemiprodOptions {
     readonly local: boolean;
     readonly forLive: boolean;
     readonly addTokor: boolean;
+    readonly addWales: boolean;
     readonly skipSpamPurge: boolean;
     readonly purgeAllSpam: boolean;
     readonly mongoUri?: string;
@@ -36,16 +39,99 @@ export interface TargetUpdatePlan {
     readonly update: Record<string, unknown>;
 }
 
+export interface NewTargetSeedSpec {
+    readonly address: string;
+    readonly rules: {
+        readonly alias: string;
+        readonly enabled: boolean;
+        readonly simulationMode: boolean;
+        readonly weightMultiplier: number;
+        readonly minPrice: number;
+        readonly maxPrice: number;
+        readonly maxUsdcPerTrade: number;
+        readonly maxExposureUsdc: number;
+        readonly buyCooldownSeconds: number;
+        readonly minWhaleTradeUsdc: number;
+    };
+    readonly rationale: string;
+}
+
 const SPAM_REJECTION_REGEX =
     /^(SOLDE_INSUFFISANT|COOLDOWN_ANTI_RAFALE|TAILLE_SOUS_MINIMUM|EXPOSITION_MAX_BALEINE_ATTEINTE|EXPOSITION_MAX_MARCHE_ATTEINTE)/;
 
 export const TOKOR_ADDRESS = "0xa19cbababc312f9df185e49d7004c249ed1ade6b";
+export const HQB_PREDICTION_ADDRESS = "0x76eca4109d0dfe8649d5e3861dfccac67ae7d630";
+export const RUSSELL_ADDRESS = "0x118689b24aead1d6e9507b8068d056b2ec4f051b";
+
+export const NEW_WALES_TARGETS: readonly NewTargetSeedSpec[] = [
+    {
+        address: TOKOR_ADDRESS,
+        rules: {
+            alias: "Tokor",
+            enabled: true,
+            simulationMode: true,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 35,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 10,
+        },
+        rationale: "Candidat #1 Wales.md (ROI/Vol 10.64%, +$336k/7j, 126 trades/j)",
+    },
+    {
+        address: HQB_PREDICTION_ADDRESS,
+        rules: {
+            alias: "hqb.prediction",
+            enabled: true,
+            simulationMode: true,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 25,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 10,
+        },
+        rationale: "Secondaire Wales.md (ROI/Vol 8.41%, filtré >$10 anti-spam BTC)",
+    },
+    {
+        address: RUSSELL_ADDRESS,
+        rules: {
+            alias: "russell110320",
+            enabled: true,
+            simulationMode: true,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 35,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 10,
+        },
+        rationale: "Secondaire Wales.md (Weather/Macro long terme, +$5.3k/30j)",
+    },
+];
+
+export function selectWalesTargetsToUpsert(
+    options: Pick<TuneSemiprodOptions, "addTokor" | "addWales">
+): readonly NewTargetSeedSpec[] {
+    if (options.addWales) {
+        return NEW_WALES_TARGETS;
+    }
+    if (options.addTokor) {
+        return NEW_WALES_TARGETS.filter((t) => t.address === TOKOR_ADDRESS);
+    }
+    return [];
+}
 
 export function parseTuneArgs(args: readonly string[]): TuneSemiprodOptions {
     let apply = false;
     let local = false;
     let forLive = false;
     let addTokor = false;
+    let addWales = false;
     let skipSpamPurge = false;
     let purgeAllSpam = false;
     let mongoUri: string | undefined;
@@ -67,6 +153,9 @@ export function parseTuneArgs(args: readonly string[]): TuneSemiprodOptions {
             case "--add-tokor":
                 addTokor = true;
                 break;
+            case "--add-wales":
+                addWales = true;
+                break;
             case "--skip-spam-purge":
                 skipSpamPurge = true;
                 break;
@@ -87,7 +176,7 @@ export function parseTuneArgs(args: readonly string[]): TuneSemiprodOptions {
         }
     }
 
-    return { apply, local, forLive, addTokor, skipSpamPurge, purgeAllSpam, mongoUri };
+    return { apply, local, forLive, addTokor, addWales, skipSpamPurge, purgeAllSpam, mongoUri };
 }
 
 export function resolveMongoUri(options: Pick<TuneSemiprodOptions, "mongoUri" | "local">): string {
@@ -355,7 +444,7 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
     if (options.apply) {
         await configsCol.updateOne(
             { key: "singleton" },
-            { $set: { ...configPatch, updatedAt: Date.now() } }
+            { $set: { ...configPatch, updatedAt: new Date() } }
         );
         console.log("  ✅ Configuration globale mise à jour.");
     }
@@ -376,40 +465,44 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
         if (options.apply) {
             await targetsCol.updateOne(
                 { _id: existing._id },
-                { $set: { ...plan.update, updatedAt: Date.now() } }
+                { $set: { ...plan.update, updatedAt: new Date() } }
             );
         }
     }
 
-    if (options.addTokor) {
-        const now = Date.now();
-        const tokorExisting = await targetsCol.findOne({ address: TOKOR_ADDRESS });
-        const tokorRules = {
-            alias: "Tokor",
-            enabled: true,
-            simulationMode: true,
-            weightMultiplier: 1,
-            minPrice: 0.15,
-            maxPrice: 0.85,
-            maxUsdcPerTrade: 10,
-            maxExposureUsdc: 35,
-            buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 10,
-        };
-        if (tokorExisting) {
-            console.log("  • Tokor (Wales.md) -> Mise à jour en simulationMode=true");
+    const walesToUpsert = selectWalesTargetsToUpsert(options);
+    for (const spec of walesToUpsert) {
+        const now = new Date();
+        const addressLower = spec.address.toLowerCase();
+        const existing = await targetsCol.findOne({ address: addressLower });
+        if (existing) {
+            targetsModified++;
+            console.log(
+                `  • ${spec.rules.alias.padEnd(18)} -> Mise à jour en simulationMode=true (${spec.rationale})`
+            );
             if (options.apply) {
                 await targetsCol.updateOne(
-                    { _id: tokorExisting._id },
-                    { $set: { ...tokorRules, updatedAt: now } }
+                    { _id: existing._id },
+                    { $set: { ...spec.rules, updatedAt: now } }
                 );
             }
         } else {
-            console.log("  • Tokor (Wales.md) -> Ajout en simulationMode=true");
+            targetsModified++;
+            console.log(
+                `  • ${spec.rules.alias.padEnd(18)} -> Ajout en simulationMode=true (${spec.rationale})`
+            );
             if (options.apply) {
                 await targetsCol.insertOne({
-                    address: TOKOR_ADDRESS,
-                    ...tokorRules,
+                    address: addressLower,
+                    ...spec.rules,
+                    notifications: {
+                        webEnabled: true,
+                        discordEnabled: true,
+                        notifyOnBuy: true,
+                        notifyOnSell: true,
+                        notifyOnReject: false,
+                        notifyOnClose: true,
+                    },
                     stats: {
                         totalCopiedTrades: 0,
                         totalCopiedVolumeUsdc: 0,
@@ -481,7 +574,7 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
         }
 
         const orphanActions = planOrphanPositionFixes({ orphans, liveFilledKeys, dryOpenByKey });
-        const now = Date.now();
+        const now = new Date();
 
         for (const act of orphanActions) {
             if (act.type === "SKIP_HAS_LIVE_TRADE") {

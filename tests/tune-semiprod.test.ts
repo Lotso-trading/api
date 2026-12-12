@@ -1,9 +1,12 @@
 import { assertEquals } from "jsr:@std/assert";
 import {
     buildRecommendedConfigPatch,
+    NEW_WALES_TARGETS,
     parseTuneArgs,
     planOrphanPositionFixes,
+    selectWalesTargetsToUpsert,
     TARGET_TUNING_PLANS,
+    TOKOR_ADDRESS,
 } from "../src/scripts/tune-semiprod.ts";
 
 Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () => {
@@ -12,6 +15,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
     assertEquals(defaults.local, false);
     assertEquals(defaults.forLive, false);
     assertEquals(defaults.addTokor, false);
+    assertEquals(defaults.addWales, false);
     assertEquals(defaults.skipSpamPurge, false);
     assertEquals(defaults.purgeAllSpam, false);
 
@@ -21,6 +25,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
         "--local",
         "--for-live",
         "--add-tokor",
+        "--add-wales",
         "--purge-all-spam",
         "--mongo-uri",
         "mongodb://localhost:27017/polymarket_copy",
@@ -29,6 +34,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
     assertEquals(parsed.local, true);
     assertEquals(parsed.forLive, true);
     assertEquals(parsed.addTokor, true);
+    assertEquals(parsed.addWales, true);
     assertEquals(parsed.purgeAllSpam, true);
     assertEquals(parsed.mongoUri, "mongodb://localhost:27017/polymarket_copy");
 });
@@ -104,4 +110,25 @@ Deno.test("tune-semiprod - TARGET_TUNING_PLANS couvre BreakTheBank, les 6 cibles
     const balthazar = TARGET_TUNING_PLANS.find((p) => p.alias === "Balthazar");
     assertEquals(balthazar?.update.minPrice, 0.15);
     assertEquals(balthazar?.update.maxExposureUsdc, 75);
+});
+
+Deno.test("tune-semiprod - selectWalesTargetsToUpsert sélectionne Tokor ou les 3 cibles Wales.md en simulation", () => {
+    assertEquals(selectWalesTargetsToUpsert({ addTokor: false, addWales: false }), []);
+
+    const tokorOnly = selectWalesTargetsToUpsert({ addTokor: true, addWales: false });
+    assertEquals(tokorOnly.length, 1);
+    assertEquals(tokorOnly[0]?.address, TOKOR_ADDRESS);
+    assertEquals(tokorOnly[0]?.rules.simulationMode, true);
+
+    const allWales = selectWalesTargetsToUpsert({ addTokor: false, addWales: true });
+    assertEquals(allWales.length, NEW_WALES_TARGETS.length);
+    assertEquals(
+        allWales.map((w) => w.rules.alias),
+        ["Tokor", "hqb.prediction", "russell110320"]
+    );
+    for (const w of allWales) {
+        assertEquals(w.rules.enabled, true);
+        assertEquals(w.rules.simulationMode, true);
+        assertEquals(w.rules.minWhaleTradeUsdc, 10);
+    }
 });
