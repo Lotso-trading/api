@@ -1,6 +1,7 @@
 import { assertEquals } from "jsr:@std/assert";
 import {
     buildRecommendedConfigPatch,
+    FAST_WHALES_TARGETS,
     NEW_WALES_TARGETS,
     parseTuneArgs,
     planOrphanPositionFixes,
@@ -16,6 +17,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
     assertEquals(defaults.forLive, false);
     assertEquals(defaults.addTokor, false);
     assertEquals(defaults.addWales, false);
+    assertEquals(defaults.addFastWhales, false);
     assertEquals(defaults.skipSpamPurge, false);
     assertEquals(defaults.purgeAllSpam, false);
 
@@ -26,6 +28,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
         "--for-live",
         "--add-tokor",
         "--add-wales",
+        "--add-fast-whales",
         "--purge-all-spam",
         "--mongo-uri",
         "mongodb://localhost:27017/polymarket_copy",
@@ -35,6 +38,7 @@ Deno.test("tune-semiprod - parseTuneArgs gère les options CLI attendues", () =>
     assertEquals(parsed.forLive, true);
     assertEquals(parsed.addTokor, true);
     assertEquals(parsed.addWales, true);
+    assertEquals(parsed.addFastWhales, true);
     assertEquals(parsed.purgeAllSpam, true);
     assertEquals(parsed.mongoUri, "mongodb://localhost:27017/polymarket_copy");
 });
@@ -46,6 +50,8 @@ Deno.test("tune-semiprod - buildRecommendedConfigPatch évite le blocage maxOpen
     });
     assertEquals(semiProdPatch.maxOpenPositions, 0);
     assertEquals(semiProdPatch.balancePercentPerTrade, 0.05);
+    assertEquals(semiProdPatch.minTradeSizeUsdc, 2);
+    assertEquals(semiProdPatch.maxResolutionDays, 14);
     assertEquals(semiProdPatch.maxAllocatedCapitalUsdc, 0);
     assertEquals(semiProdPatch.profitReinvestmentPercent, 75);
     assertEquals(semiProdPatch.minTradeBehavior, "CLAMP_TO_MIN");
@@ -98,21 +104,33 @@ Deno.test("tune-semiprod - planOrphanPositionFixes gère flip, collision et excl
     assertEquals(actions[2]?.type, "SKIP_HAS_LIVE_TRADE");
 });
 
-Deno.test("tune-semiprod - TARGET_TUNING_PLANS couvre BreakTheBank, les 6 cibles mortes et Balthazar/RN1/HRH", () => {
+Deno.test("tune-semiprod - TARGET_TUNING_PLANS désactive les perdantes et resserre HomeRunHazard", () => {
     const aliases = new Set(TARGET_TUNING_PLANS.map((p) => p.alias));
     assertEquals(aliases.has("BreakTheBank"), true);
     assertEquals(aliases.has("RepTrump"), true);
     assertEquals(aliases.has("Theo4"), true);
     assertEquals(aliases.has("Balthazar"), true);
     assertEquals(aliases.has("RN1"), true);
+    assertEquals(aliases.has("Tokor"), true);
     assertEquals(aliases.has("HomeRunHazard"), true);
 
     const balthazar = TARGET_TUNING_PLANS.find((p) => p.alias === "Balthazar");
-    assertEquals(balthazar?.update.minPrice, 0.15);
-    assertEquals(balthazar?.update.maxExposureUsdc, 75);
+    assertEquals(balthazar?.update.enabled, false);
+
+    const rn1 = TARGET_TUNING_PLANS.find((p) => p.alias === "RN1");
+    assertEquals(rn1?.update.enabled, false);
+
+    const tokor = TARGET_TUNING_PLANS.find((p) => p.alias === "Tokor");
+    assertEquals(tokor?.update.enabled, false);
+
+    const hrh = TARGET_TUNING_PLANS.find((p) => p.alias === "HomeRunHazard");
+    assertEquals(hrh?.update.enabled, true);
+    assertEquals(hrh?.update.maxUsdcPerTrade, 5);
+    assertEquals(hrh?.update.maxExposureUsdc, 35);
+    assertEquals(hrh?.update.maxResolutionDays, 7);
 });
 
-Deno.test("tune-semiprod - selectWalesTargetsToUpsert sélectionne Tokor ou les 3 cibles Wales.md en simulation", () => {
+Deno.test("tune-semiprod - selectWalesTargetsToUpsert sélectionne Tokor, Wales.md ou les 5 baleines rapides Tier-1", () => {
     assertEquals(selectWalesTargetsToUpsert({ addTokor: false, addWales: false }), []);
 
     const tokorOnly = selectWalesTargetsToUpsert({ addTokor: true, addWales: false });
@@ -126,9 +144,20 @@ Deno.test("tune-semiprod - selectWalesTargetsToUpsert sélectionne Tokor ou les 
         allWales.map((w) => w.rules.alias),
         ["Tokor", "hqb.prediction", "russell110320"]
     );
-    for (const w of allWales) {
+
+    const fastWhales = selectWalesTargetsToUpsert({
+        addTokor: false,
+        addWales: false,
+        addFastWhales: true,
+    });
+    assertEquals(fastWhales.length, FAST_WHALES_TARGETS.length);
+    assertEquals(
+        fastWhales.map((w) => w.rules.alias),
+        ["GetsOnBase", "Po1yamory", "flimsydragon5514", "MuselBets", "ITSWAR"]
+    );
+    for (const w of fastWhales) {
         assertEquals(w.rules.enabled, true);
         assertEquals(w.rules.simulationMode, true);
-        assertEquals(w.rules.minWhaleTradeUsdc, 10);
+        assertEquals((w.rules.maxResolutionDays ?? 99) <= 7, true);
     }
 });

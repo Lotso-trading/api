@@ -135,6 +135,9 @@ export class TargetModel {
     @Prop({ required: false })
     maxPrice?: number;
 
+    @Prop({ required: false })
+    maxResolutionDays?: number;
+
     @Prop({ required: false, default: false })
     simulationMode?: boolean;
 

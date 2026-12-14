@@ -23,6 +23,7 @@ import {
 import { findByIdOrThrow } from "../../common/utils/entity-lookup.util.ts";
 import {
     buildDryRunFilter,
+    isDryRunRecord,
     matchesActiveExecutionMode,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
@@ -757,7 +758,7 @@ export class PositionsService implements OnModuleInit {
             outcomeOptions?: string[];
         };
         const targetAssetAddress = (trade.assetAddress || trade.conditionId).toLowerCase();
-        const tradeIsDryRun = Boolean(trade.isDryRun);
+        const tradeIsDryRun = isDryRunRecord(trade.isDryRun);
         const existing = await this.positionModel.findOne({
             conditionId: trade.conditionId,
             assetAddress: targetAssetAddress,
@@ -953,7 +954,7 @@ export class PositionsService implements OnModuleInit {
         const query: Record<string, unknown> = {
             conditionId: trade.conditionId,
             status: { $ne: "CLOSED" },
-            ...buildDryRunFilter(Boolean(trade.isDryRun)),
+            ...buildDryRunFilter(isDryRunRecord(trade.isDryRun)),
         };
         if (trade.assetAddress) {
             query.assetAddress = trade.assetAddress.toLowerCase();
@@ -1089,7 +1090,9 @@ export class PositionsService implements OnModuleInit {
             targetAddress: String(doc.targetAddress),
             openedAt: Number(doc.openedAt),
             updatedAt: Number(doc.updatedAt),
-            ...(doc.isDryRun !== undefined ? { isDryRun: Boolean(doc.isDryRun) } : {}),
+            ...(doc.isDryRun !== undefined && doc.isDryRun !== null
+                ? { isDryRun: Boolean(doc.isDryRun) }
+                : {}),
         };
     }
 }

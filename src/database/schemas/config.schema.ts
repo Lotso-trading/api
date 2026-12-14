@@ -62,6 +62,9 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
     @Prop({ required: true, default: 0 })
     maxDailyLossUsdc!: number;
 
+    @Prop({ required: true, default: 0 })
+    maxResolutionDays!: number;
+
     @Prop({ required: true, default: true })
     allowMarketAccumulation!: boolean;
 

@@ -423,7 +423,7 @@ export class WhaleTradesService {
             transactionHash: doc.transactionHash ? String(doc.transactionHash) : undefined,
             detectedAt: Number(doc.detectedAt),
             source: (doc.source as WhaleTradeRecord["source"]) || "POLYMARKET_API",
-            isDryRun: doc.isDryRun === undefined ? true : Boolean(doc.isDryRun),
+            isDryRun: doc.isDryRun !== false,
             botAction: doc.botAction as WhaleTradeRecord["botAction"],
             botTradeId: doc.botTradeId ? String(doc.botTradeId) : undefined,
             botCostUsdc: Number(doc.botCostUsdc ?? 0),
