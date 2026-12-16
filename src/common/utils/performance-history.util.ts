@@ -8,6 +8,16 @@ import {
     type WhaleTradeResolutionStatus,
 } from "@lotso-trading/shared";
 
+function resolveRejectionCategoryWithExtensions(reason?: string): RejectionCategory {
+    if (reason?.startsWith("HORIZON_TROP_LOINTAIN")) {
+        return "RISK_LIMITS";
+    }
+    if (reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF")) {
+        return "SLIPPAGE";
+    }
+    return classifyRejectionCategory(reason);
+}
+
 export type PerformanceEventKind =
     | "BASELINE"
     | "REPLICATED"
@@ -352,7 +362,8 @@ export function buildPerformanceTimeline(params: {
         potentialPnlUsdc?: number;
         isUnrealizedPotential: boolean;
     } => {
-        const category = item.rejectionCategory ?? classifyRejectionCategory(item.rejectionReason);
+        const category =
+            item.rejectionCategory ?? resolveRejectionCategoryWithExtensions(item.rejectionReason);
 
         let intendedOrderUsdc = Number(item.intendedOrderUsdc || 0);
         let intendedShares = Number(item.intendedShares || 0);
@@ -866,7 +877,8 @@ export function buildPerformanceTimeline(params: {
                 botAction: "REJECTED",
                 rejectionReason: tr.rejectionReason,
                 rejectionCategory:
-                    meta?.rejectionCategory ?? classifyRejectionCategory(tr.rejectionReason),
+                    meta?.rejectionCategory ??
+                    resolveRejectionCategoryWithExtensions(tr.rejectionReason),
                 whaleShares: tr.whaleShares,
                 whaleSizeUsdc: tr.whaleSizeUsdc,
                 intendedOrderUsdc: meta?.intendedOrderUsdc ?? tr.intendedOrderUsdc,

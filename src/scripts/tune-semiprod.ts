@@ -12,11 +12,11 @@
  *   --mongo-uri <uri>  Surcharge explicitement MONGODB_URI
  *   --for-live         Active aussi maxOpenPositions=20 (recommandé sur base neuve / go-live,
  *                      évite le blocage si >20 positions Balthazar ouvertes existent déjà)
- *   --add-tokor        Ajoute ou met à jour `Tokor` en simulationMode=true avec garde-fous
+ *   --add-tokor        Ajoute ou met à jour `Tokor` en simulationMode=false avec garde-fous
  *   --add-wales        Ajoute ou met à jour les 3 cibles retenues de Wales.md
- *                      (`Tokor`, `hqb.prediction`, `russell110320`) en simulationMode=true
- *   --add-fast-whales  Ajoute ou met à jour les 5 baleines rapides Tier-1
- *                      (`GetsOnBase`, `Po1yamory`, `flimsydragon5514`, `MuselBets`, `ITSWAR`) en simulationMode=true
+ *                      (`Tokor`, `hqb.prediction`, `russell110320`) en simulationMode=false
+ *   --add-fast-whales  Ajoute ou met à jour les 15 baleines rapides
+ *                      (`Po1yamory`, `GetsOnBase`, `123111111111111`, etc.) en simulationMode=false
  *   --skip-spam-purge  Ne purge pas les rejets spam de la collection `trades`
  *   --purge-all-spam   Purge tous les rejets spam sans conserver les dernières 24h
  */
@@ -56,6 +56,7 @@ export interface NewTargetSeedSpec {
         readonly buyCooldownSeconds: number;
         readonly minWhaleTradeUsdc: number;
         readonly maxResolutionDays?: number;
+        readonly allowMarketAccumulation?: boolean;
     };
     readonly rationale: string;
 }
@@ -74,91 +75,280 @@ export const MUSELBETS_ADDRESS = "0xa774b089d6100391f91c5b57a5b25c5e012ea0ff";
 export const ITSWAR_ADDRESS = "0x44d96b8f1d8a5ed20f902b9f1f01efeeb0341bc7";
 
 export const FAST_WHALES_TARGETS: readonly NewTargetSeedSpec[] = [
-    {
-        address: GETS_ON_BASE_ADDRESS,
-        rules: {
-            alias: "GetsOnBase",
-            enabled: true,
-            simulationMode: true,
-            weightMultiplier: 1,
-            minPrice: 0.25,
-            maxPrice: 0.85,
-            maxUsdcPerTrade: 10,
-            maxExposureUsdc: 60,
-            buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 25,
-            maxResolutionDays: 7,
-        },
-        rationale: "Tier-1 rapide (Football, +31.29% all-time, 61.8% WR, médiane 4.3h, 0% 2027)",
-    },
+    // Pilier #1 — NBA O/U & spreads (+$113.66 / +75.8% ROI en 48h, 13W/2L)
     {
         address: PO1YAMORY_ADDRESS,
         rules: {
             alias: "Po1yamory",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
-            minPrice: 0.25,
+            minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 10,
-            maxExposureUsdc: 60,
+            maxExposureUsdc: 100,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 25,
+            minWhaleTradeUsdc: 0,
             maxResolutionDays: 5,
+            allowMarketAccumulation: false,
         },
         rationale:
-            "Tier-1 rapide (NBA O/U & spreads, +29.61%/7j +17.7%/30j, médiane 1.6h, 0% dual)",
+            "Pilier NBA (+$113.66 / 13W-2L en 48h, +19.6%/30j Polymarket, 1 pari/marché, exp $100)",
     },
     {
-        address: FLIMSYDRAGON_ADDRESS,
+        address: GETS_ON_BASE_ADDRESS,
         rules: {
-            alias: "flimsydragon5514",
+            alias: "GetsOnBase",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
-            minPrice: 0.25,
+            minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 10,
             maxExposureUsdc: 60,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 25,
-            maxResolutionDays: 5,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 7,
+            allowMarketAccumulation: false,
         },
-        rationale: "Tier-1 rapide (NBA spreads/O-U, +15.91% all-time, 62.5% WR, médiane 3.7h)",
+        rationale: "Tier-1 Football (+31.3% all-time, +24.2%/7j, médiane 4.3h, 0% 2027)",
     },
     {
-        address: MUSELBETS_ADDRESS,
+        address: "0x3a50cb2a4a167cc8fb328105b8bf5ded3ac1241e",
         rules: {
-            alias: "MuselBets",
+            alias: "123111111111111",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
-            minPrice: 0.25,
+            minPrice: 0.15,
             maxPrice: 0.85,
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-A Esports (+$21.12 / 3W-1L en 48h, +28.7%/30j Polymarket, médiane 2.4h)",
+    },
+    {
+        address: "0x92839e2d4f467ae41dc141913585afad1d474277",
+        rules: {
+            alias: "wangyou1288",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.88,
             maxUsdcPerTrade: 8,
             maxExposureUsdc: 50,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 20,
+            minWhaleTradeUsdc: 0,
             maxResolutionDays: 5,
+            allowMarketAccumulation: false,
         },
-        rationale: "Tier-1 rapide (Dota2/CS2/Tennis, +15.09% all-time, 57.9% WR, médiane 2.8h)",
+        rationale:
+            "Tier-A Dota 2 (depuis juil. 2026, +28.5%/7j, +10.7% all-time, 81.8% WR, médiane 3.7h)",
+    },
+    {
+        address: "0x686107dd85c8019a881cd274041e57553b20bb2d",
+        rules: {
+            alias: "sal9999",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 8,
+            maxExposureUsdc: 45,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-A Football (+$5.76 / 1W-0L en 48h, +13.3%/30j Polymarket, médiane 7.9h)",
+    },
+    {
+        address: "0xf0e9c339e5006231de664d025eee0ec172221a15",
+        rules: {
+            alias: "0xF0e9c3",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 8,
+            maxExposureUsdc: 45,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-A NBA/UFC (+$5.16 / +28.7% ROI en 48h, +7.7%/30j Polymarket)",
     },
     {
         address: ITSWAR_ADDRESS,
         rules: {
             alias: "ITSWAR",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
-            minPrice: 0.25,
+            minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 8,
             maxExposureUsdc: 45,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 20,
+            minWhaleTradeUsdc: 0,
             maxResolutionDays: 7,
+            allowMarketAccumulation: false,
         },
-        rationale: "Tier-1 rapide (UFC/NHL, +17.97% all-time, 61.9% WR, médiane 5.3h)",
+        rationale: "Tier-1 UFC/NHL (+19.7%/7j, +19.2% all-time, médiane 5.3h)",
+    },
+    {
+        address: "0x36a4978843cb404ce522a6183ba779174ccfb736",
+        rules: {
+            alias: "illenial",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 8,
+            maxExposureUsdc: 45,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-A CS2 (+16.5%/7j, +17.1% all-time, 58.8% WR, médiane 2.7h)",
+    },
+    {
+        address: "0xcd2a95766c577d075964f31c53ea3400d93799fb",
+        rules: {
+            alias: "ViLkaa",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 8,
+            maxExposureUsdc: 45,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-A NFL/Boxe (+31.7%/7j, +16.5% all-time, 67.6% WR, médiane 1.7h)",
+    },
+    {
+        address: "0x5fdd66ffd0325d4e8d1d86fbec50caa31770a747",
+        rules: {
+            alias: "juice-fruit",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 8,
+            maxExposureUsdc: 45,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale:
+            "Tier-A Football PL (depuis jan. 2026, +$398k / +25.1%/7j, filtré <=5j anti-2027)",
+    },
+    {
+        address: "0xab804828bc83de0570e04f7290cfbce05b7b7923",
+        rules: {
+            alias: "shilfCrypto",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.9,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 35,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 7,
+            allowMarketAccumulation: false,
+        },
+        rationale:
+            "Tier-A NBA/Tennis (depuis oct. 2024, +8.0%/24h, 79.1% WR, horizon 7j pour tournois)",
+    },
+    {
+        address: "0x465ace6ef4d7e4c09bdb0fad52ef7016286ec619",
+        rules: {
+            alias: "0x465aCE",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.82,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 25,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 2,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Horizon court <=2j et garde-fou slippage négatif -5% anti-carnet creux",
+    },
+    {
+        address: "0x2b9487bc9acdee20c214f966bfd5375f39489000",
+        rules: {
+            alias: "rowdymoose7215",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-B NFL/NBA (+13.9%/7j, 85.7% WR, médiane 2.6h)",
+    },
+    {
+        address: "0x4892c821a5b14fff5972f7e509d2db2f752f5661",
+        rules: {
+            alias: "0to200k",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-B CS2 (+24.2%/7j, +16.7% all-time, en attente prochain tournoi)",
+    },
+    {
+        address: "0x252efee5f0622bdcdd48c11d3103fdf23bab89aa",
+        rules: {
+            alias: "potm123",
+            enabled: true,
+            simulationMode: false,
+            weightMultiplier: 1,
+            minPrice: 0.15,
+            maxPrice: 0.85,
+            maxUsdcPerTrade: 4,
+            maxExposureUsdc: 20,
+            buyCooldownSeconds: 300,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 5,
+            allowMarketAccumulation: false,
+        },
+        rationale: "Tier-B Dota 2 bridé (+13.3%/7j Polymarket, cap $4/exp $20)",
     },
 ];
 
@@ -168,14 +358,16 @@ export const NEW_WALES_TARGETS: readonly NewTargetSeedSpec[] = [
         rules: {
             alias: "Tokor",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
             minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 10,
             maxExposureUsdc: 35,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 10,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 7,
+            allowMarketAccumulation: false,
         },
         rationale: "Candidat #1 Wales.md (ROI/Vol 10.64%, +$336k/7j, 126 trades/j)",
     },
@@ -184,32 +376,36 @@ export const NEW_WALES_TARGETS: readonly NewTargetSeedSpec[] = [
         rules: {
             alias: "hqb.prediction",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
             minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 5,
             maxExposureUsdc: 25,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 10,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 7,
+            allowMarketAccumulation: false,
         },
-        rationale: "Secondaire Wales.md (ROI/Vol 8.41%, filtré >$10 anti-spam BTC)",
+        rationale: "Secondaire Wales.md (ROI/Vol 8.41%, petits trades autorisés)",
     },
     {
         address: RUSSELL_ADDRESS,
         rules: {
             alias: "russell110320",
             enabled: true,
-            simulationMode: true,
+            simulationMode: false,
             weightMultiplier: 1,
             minPrice: 0.15,
             maxPrice: 0.85,
             maxUsdcPerTrade: 5,
             maxExposureUsdc: 35,
             buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 10,
+            minWhaleTradeUsdc: 0,
+            maxResolutionDays: 14,
+            allowMarketAccumulation: false,
         },
-        rationale: "Secondaire Wales.md (Weather/Macro long terme, +$5.3k/30j)",
+        rationale: "Secondaire Wales.md (Weather/Macro, horizon <=14j, +$5.3k/30j)",
     },
 ];
 
@@ -338,22 +534,23 @@ export function buildRecommendedConfigPatch(options: {
 }): Record<string, unknown> {
     const patch: Record<string, unknown> = {
         sizingMode: "PERCENT_BALANCE",
-        balancePercentPerTrade: 0.05,
-        maxCapPerTradeUsdc: 20,
-        maxExposurePerMarketUsdc: 25,
+        balancePercentPerTrade: 0.03,
+        maxCapPerTradeUsdc: 10,
+        maxExposurePerMarketUsdc: 10,
         maxExposurePerTargetUsdc: 100,
         minCashReserveUsdc: 2,
         minTradeSizeUsdc: 2,
         minTradeBehavior: "CLAMP_TO_MIN",
-        minWhaleTradeUsdc: 10,
+        minWhaleTradeUsdc: 0,
         buyCooldownSeconds: 300,
-        allowMarketAccumulation: true,
+        allowMarketAccumulation: false,
         maxSlippagePercent: 3,
+        maxNegativeSlippagePercent: 5,
         rejectWhenOrderbookUnavailable: true,
-        minPrice: 0.05,
+        minPrice: 0.15,
         maxPrice: 0.85,
         maxResolutionDays: 14,
-        maxDailyLossUsdc: 30,
+        maxDailyLossUsdc: 120,
         maxAllocatedCapitalUsdc: 0,
         profitReinvestmentPercent: 75,
         copySellOrders: true,
@@ -362,109 +559,251 @@ export function buildRecommendedConfigPatch(options: {
         autoRedeemEnabled: true,
     };
 
-    if (options.forLive) {
-        patch.maxOpenPositions = 20;
-    } else if (options.openDryRunPositionsCount < 20) {
-        patch.maxOpenPositions = 20;
-    } else {
-        // Conserve 0 sur la semi-prod actuelle (126 positions ouvertes dont 95 Balthazar)
-        // afin d'éviter un blocage immédiat MAX_POSITIONS_OUVERTES_ATTEINT.
-        patch.maxOpenPositions = 0;
-    }
+    patch.maxOpenPositions = options.forLive ? 20 : 0;
 
     return patch;
 }
 
+const DEFAULT_REACTIVATED_TARGET_OVERRIDES = {
+    enabled: true,
+    simulationMode: false,
+    minWhaleTradeUsdc: 0,
+    allowMarketAccumulation: false,
+    minPrice: 0.15,
+    maxPrice: 0.85,
+    buyCooldownSeconds: 300,
+} as const;
+
+function makeReactivatedTargetUpdate(
+    overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+    return {
+        ...DEFAULT_REACTIVATED_TARGET_OVERRIDES,
+        ...overrides,
+    };
+}
+
+/**
+ * Calcule les mises à jour de normalisation appliquées à chaque baleine existante en base :
+ * réactivation (`enabled=true`), désactivation du mode simulation individuel (`simulationMode=false`),
+ * autorisation des petits trades (`minWhaleTradeUsdc=0`), blocage du doubling-down (`allowMarketAccumulation=false`),
+ * et bornes saines (`minPrice<=0.15`, `maxUsdcPerTrade<=10`, `maxExposureUsdc<=100`, `maxResolutionDays<=14`).
+ */
+export function buildGlobalTargetNormalizationPatch(doc: Record<string, unknown>): {
+    readonly setFields: Record<string, unknown>;
+    readonly unsetFields: Record<string, "">;
+} {
+    const setFields: Record<string, unknown> = {
+        enabled: true,
+        simulationMode: false,
+        minWhaleTradeUsdc: 0,
+        allowMarketAccumulation: false,
+    };
+
+    if (typeof doc.minPrice === "number" && doc.minPrice > 0.15) {
+        setFields.minPrice = 0.15;
+    }
+    if (typeof doc.maxUsdcPerTrade === "number" && doc.maxUsdcPerTrade > 10) {
+        setFields.maxUsdcPerTrade = 10;
+    }
+    if (typeof doc.maxExposureUsdc === "number" && doc.maxExposureUsdc > 100) {
+        setFields.maxExposureUsdc = 100;
+    }
+    if (typeof doc.buyCooldownSeconds !== "number" || doc.buyCooldownSeconds < 300) {
+        setFields.buyCooldownSeconds = 300;
+    }
+    if (
+        typeof doc.maxResolutionDays !== "number" ||
+        doc.maxResolutionDays <= 0 ||
+        doc.maxResolutionDays > 14
+    ) {
+        setFields.maxResolutionDays = 14;
+    }
+
+    const unsetFields: Record<string, ""> = {};
+    for (const overrideField of [
+        "minTradeBehavior",
+        "minTradeSizeUsdc",
+        "maxNegativeSlippagePercent",
+    ]) {
+        if (doc[overrideField] !== undefined) {
+            unsetFields[overrideField] = "";
+        }
+    }
+
+    return { setFields, unsetFields };
+}
+
 export const TARGET_TUNING_PLANS: readonly TargetUpdatePlan[] = [
-    // Désactivation de la baleine déficitaire encore active (-189.85 USDC, ROI -27.3%)
     {
         address: "0xf0318c32136c2db7fec88b84869aee6a1106c80c",
         alias: "BreakTheBank",
-        actionLabel: "Désactiver (déficitaire -189.85 USDC)",
-        update: { enabled: false },
+        actionLabel: "Réactiver en réel sans simu, petits trades autorisés (cap $5, <=7j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 35,
+            maxResolutionDays: 7,
+        }),
     },
-    // Désactivation des 6 cibles mortes (0 trade en semi-prod, inactives sur Polymarket)
     {
         address: "0x863134d00841b2e200492805a01e1e2f5defaa53",
         alias: "RepTrump",
-        actionLabel: "Désactiver (inactive depuis oct. 2024)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x78b9ac44a6d7d7a076c14e0ad518b301b63c6b76",
         alias: "Len9311238",
-        actionLabel: "Désactiver (inactive depuis nov. 2024)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x56687bf447db6ffa42ffe2204a05edaa20f55839",
         alias: "Theo4",
-        actionLabel: "Désactiver (inactive depuis nov. 2024)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x885783760858e1bd5dd09a3c3f916cfa251ac270",
         alias: "BetTom42",
-        actionLabel: "Désactiver (inactive depuis nov. 2024)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x17db3fcd93ba12d38382a0cade24b200185c5f6d",
         alias: "fengdubiying",
-        actionLabel: "Désactiver (inactive depuis juil. 2026)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x94f199fb7789f1aef7fff6b758d6b375100f4c7a",
         alias: "KeyTransporter",
-        actionLabel: "Désactiver (inactive depuis fév. 2026)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu avec garde-fous ($10 cap, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 50,
+            maxResolutionDays: 14,
+        }),
     },
-    // Rotation : désactivation des perdantes/long-terme et recentrage sur HomeRunHazard
     {
         address: "0x5a218c7ad04135830a45c41aaed7294df7809318",
         alias: "Balthazar",
-        actionLabel: "Désactiver (immobilisation long-terme 2027+)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $5, horizon <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 75,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x2005d16a84ceefa912d4e380cd32e7ff827875ea",
         alias: "RN1",
-        actionLabel: "Désactiver (hémorragie semi-prod -$187, dual-side/ROI -0.35% 30j)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $10, anti-accum)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 100,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: TOKOR_ADDRESS,
         alias: "Tokor",
-        actionLabel: "Désactiver (déficitaire en semi-prod)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $10, <=7j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 10,
+            maxExposureUsdc: 35,
+            maxResolutionDays: 7,
+        }),
     },
     {
         address: HQB_PREDICTION_ADDRESS,
         alias: "hqb.prediction",
-        actionLabel: "Désactiver (rotation vers baleines rapides Tier-1)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $5, <=7j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 25,
+            maxResolutionDays: 7,
+        }),
     },
     {
         address: RUSSELL_ADDRESS,
         alias: "russell110320",
-        actionLabel: "Désactiver (thèse long terme)",
-        update: { enabled: false },
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $5, <=14j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 35,
+            maxResolutionDays: 14,
+        }),
     },
     {
         address: "0x5268527977f700f9bf9b6d5cd843859e4e70135d",
         alias: "HomeRunHazard",
-        actionLabel: "Resserrer minPrice=0.25, maxPrice=0.80, maxCap=5$, maxExp=35$, maxHorizon=7j",
-        update: {
-            enabled: true,
-            minPrice: 0.25,
-            maxPrice: 0.8,
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap $5, exp $35, <=7j)",
+        update: makeReactivatedTargetUpdate({
             maxUsdcPerTrade: 5,
             maxExposureUsdc: 35,
-            buyCooldownSeconds: 300,
-            minWhaleTradeUsdc: 10,
             maxResolutionDays: 7,
-        },
+        }),
+    },
+    {
+        address: FLIMSYDRAGON_ADDRESS,
+        alias: "flimsydragon5514",
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap conservateur $5, <=5j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            maxResolutionDays: 5,
+        }),
+    },
+    {
+        address: MUSELBETS_ADDRESS,
+        alias: "MuselBets",
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap conservateur $5, <=5j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            maxResolutionDays: 5,
+        }),
+    },
+    {
+        address: "0x3c98f5c4398a64fb6fa7555d545f539127de1201",
+        alias: "yummyosprey8472",
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap conservateur $5, <=5j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            maxResolutionDays: 5,
+        }),
+    },
+    {
+        address: "0x6b707305c410f4c2ae4e2c1c08406abb40b34828",
+        alias: "CatBowl",
+        actionLabel: "Réactiver sans simu, petits trades autorisés (cap conservateur $5, <=5j)",
+        update: makeReactivatedTargetUpdate({
+            maxUsdcPerTrade: 5,
+            maxExposureUsdc: 30,
+            maxResolutionDays: 5,
+        }),
     },
 ];
 
@@ -587,17 +926,34 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
     }
 
     // -------------------------------------------------------------------------
-    // 2. Nettoyage & paramétrage individuel des baleines (`targets`)
+    // 2. Normalisation globale + paramétrage individuel des baleines (`targets`)
     // -------------------------------------------------------------------------
-    console.log("\n[2/4] Mise à jour des cibles (`targets`)...");
+    console.log("\n[2/4] Normalisation et réactivation de toutes les cibles (`targets`)...");
     let targetsModified = 0;
+    const allTargets = await targetsCol.find({}).toArray();
+    for (const existingTarget of allTargets) {
+        const { setFields, unsetFields } = buildGlobalTargetNormalizationPatch(existingTarget);
+        const targetUpdateOp: Record<string, unknown> = {
+            $set: { ...setFields, updatedAt: new Date() },
+        };
+        if (Object.keys(unsetFields).length > 0) {
+            targetUpdateOp.$unset = unsetFields;
+        }
+        targetsModified++;
+        console.log(
+            `  • ${String(existingTarget.alias ?? existingTarget.address).padEnd(18)} -> enabled=true, simulationMode=false, minWhaleTradeUsdc=0`
+        );
+        if (options.apply) {
+            await targetsCol.updateOne({ _id: existingTarget._id }, targetUpdateOp);
+        }
+    }
+
     for (const plan of TARGET_TUNING_PLANS) {
         const existing = await targetsCol.findOne({ address: plan.address.toLowerCase() });
         if (!existing) {
             console.log(`  • ${plan.alias}: absente en base, ignorée.`);
             continue;
         }
-        targetsModified++;
         console.log(`  • ${plan.alias.padEnd(18)} -> ${plan.actionLabel}`);
         if (options.apply) {
             await targetsCol.updateOne(
@@ -615,7 +971,7 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
         if (existing) {
             targetsModified++;
             console.log(
-                `  • ${spec.rules.alias.padEnd(18)} -> Mise à jour en simulationMode=true (${spec.rationale})`
+                `  • ${spec.rules.alias.padEnd(18)} -> Mise à jour en simulationMode=false (${spec.rationale})`
             );
             if (options.apply) {
                 await targetsCol.updateOne(
@@ -626,7 +982,7 @@ export async function runTuneSemiprod(rawArgs: readonly string[] = Deno.args): P
         } else {
             targetsModified++;
             console.log(
-                `  • ${spec.rules.alias.padEnd(18)} -> Ajout en simulationMode=true (${spec.rationale})`
+                `  • ${spec.rules.alias.padEnd(18)} -> Ajout en simulationMode=false (${spec.rationale})`
             );
             if (options.apply) {
                 await targetsCol.insertOne({

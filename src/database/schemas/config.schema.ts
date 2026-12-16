@@ -29,6 +29,9 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
     @Prop({ required: true, default: 2.0 })
     maxSlippagePercent!: number;
 
+    @Prop({ required: true, default: 5.0 })
+    maxNegativeSlippagePercent!: number;
+
     @Prop({ required: true, default: false })
     rejectWhenOrderbookUnavailable!: boolean;
 

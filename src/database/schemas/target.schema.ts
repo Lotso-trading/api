@@ -97,6 +97,9 @@ export class TargetModel {
     maxSlippagePercent?: number;
 
     @Prop({ required: false })
+    maxNegativeSlippagePercent?: number;
+
+    @Prop({ required: false })
     rejectWhenOrderbookUnavailable?: boolean;
 
     @Prop({ required: false })

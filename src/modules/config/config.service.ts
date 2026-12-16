@@ -21,6 +21,7 @@ const EDITABLE_CONFIG_FIELDS = [
     "fixedTradeAmountUsdc",
     "whaleProportionPercent",
     "maxSlippagePercent",
+    "maxNegativeSlippagePercent",
     "rejectWhenOrderbookUnavailable",
     "maxCapPerTradeUsdc",
     "maxExposurePerMarketUsdc",
@@ -216,6 +217,7 @@ export class BotConfigService implements OnModuleInit {
             maxSlippagePercent: Number(
                 doc?.maxSlippagePercent ?? DEFAULT_RISK_CONFIG.maxSlippagePercent
             ),
+            maxNegativeSlippagePercent: Number(doc?.maxNegativeSlippagePercent ?? 5.0),
             rejectWhenOrderbookUnavailable: Boolean(
                 doc?.rejectWhenOrderbookUnavailable ??
                     DEFAULT_RISK_CONFIG.rejectWhenOrderbookUnavailable
