@@ -28,6 +28,7 @@ const TEST_CONFIG = {
     jwtPublicKey: KEYS.publicKeyPem,
     botInternalApiKey: "ws-rpc-bot-key",
     jwtTtlSeconds: 3600,
+    refreshTokenTtlSeconds: 2_592_000,
     cookieSecure: "auto" as const,
 } satisfies ApiAuthConfig;
 

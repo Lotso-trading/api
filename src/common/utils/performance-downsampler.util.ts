@@ -249,7 +249,18 @@ export function buildPerformanceDashboard(params: {
     const isAllTargets = params.query.targetAddress === "ALL";
     const activeCategorySet = parseRejectionCategoriesFilter(params.query.categories);
 
-    const sortedAll = [...params.rawPoints].sort((a, b) => a.timestamp - b.timestamp);
+    let isSorted = true;
+    for (let i = 1; i < params.rawPoints.length; i++) {
+        const prev = params.rawPoints[i - 1];
+        const curr = params.rawPoints[i];
+        if (prev && curr && curr.timestamp < prev.timestamp) {
+            isSorted = false;
+            break;
+        }
+    }
+    const sortedAll = isSorted
+        ? params.rawPoints
+        : [...params.rawPoints].sort((a, b) => a.timestamp - b.timestamp);
     const hasDeltaTracking = sortedAll.some(
         (p) =>
             p.botPnlDeltaUsdc !== undefined ||

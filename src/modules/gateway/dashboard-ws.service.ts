@@ -54,7 +54,6 @@ type DashboardSubscribeParsed = z.infer<typeof DashboardSubscribeSchema>;
 
 const METRICS_TRIGGER_EVENTS = new Set([
     "trade:created",
-    "whale-trade:created",
     "position:updated",
     "position:closed",
     "positions:cleared",
@@ -67,7 +66,6 @@ const METRICS_TRIGGER_EVENTS = new Set([
 
 const DASHBOARD_GRAPH_TRIGGER_EVENTS = new Set([
     "trade:created",
-    "whale-trade:created",
     "position:updated",
     "position:closed",
     "positions:cleared",
@@ -75,7 +73,6 @@ const DASHBOARD_GRAPH_TRIGGER_EVENTS = new Set([
     "target:created",
     "target:deleted",
     "config:updated",
-    "metrics:updated",
 ]);
 
 const CLOSED_SUMMARY_TRIGGER_EVENTS = new Set([
@@ -96,6 +93,7 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
     private needsClosedSummariesPush = false;
     private needsClosedPositionsPush = false;
     private needsTargetsPush = false;
+    private unsubscribeDashboardRefresh: (() => void) | null = null;
 
     constructor(
         private readonly eventsGateway: EventsGateway,
@@ -109,6 +107,15 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
 
     onModuleInit(): void {
         this.registerAllHandlers();
+
+        if (typeof this.metricsService?.onDashboardCacheRefreshed === "function") {
+            this.unsubscribeDashboardRefresh = this.metricsService.onDashboardCacheRefreshed(() => {
+                if (!this.eventsGateway.hasConnectedDashboards()) return;
+                this.needsMetricsPush = true;
+                this.needsDashboardPush = true;
+                this.scheduleFlush();
+            });
+        }
 
         this.eventsGateway.onBroadcast((event: string, payload: unknown) => {
             if (!this.eventsGateway.hasConnectedDashboards()) return;
@@ -148,6 +155,10 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
     }
 
     onModuleDestroy(): void {
+        if (this.unsubscribeDashboardRefresh) {
+            this.unsubscribeDashboardRefresh();
+            this.unsubscribeDashboardRefresh = null;
+        }
         if (this.flushTimer !== null) {
             clearTimeout(this.flushTimer);
             this.flushTimer = null;

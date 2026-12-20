@@ -34,7 +34,12 @@ import {
     verifyTwoFactorChallengeJwt,
 } from "../src/common/utils/jwt.util.ts";
 import { computeTotpCode } from "../src/common/utils/totp.util.ts";
-import { type ApiAuthConfig, AUTH_COOKIE_NAME } from "../src/config/env.config.ts";
+import {
+    type ApiAuthConfig,
+    AUTH_COOKIE_NAME,
+    DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+    REFRESH_COOKIE_NAME,
+} from "../src/config/env.config.ts";
 import type { ConfigDocument } from "../src/database/schemas/config.schema.ts";
 import { ConfigModel } from "../src/database/schemas/config.schema.ts";
 import type { SystemConfigDocument } from "../src/database/schemas/system-config.schema.ts";
@@ -67,6 +72,7 @@ const TEST_AUTH_CONFIG: ApiAuthConfig = {
     botInternalApiKey: "bot-secret-v2-test",
     configEncryptionKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     jwtTtlSeconds: 3600,
+    refreshTokenTtlSeconds: DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
     cookieSecure: "auto",
 };
 
@@ -1537,7 +1543,7 @@ Deno.test("AuthService & AuthController - confirmTwoFactorSetup atomique/déchif
 
     // AuthController ignore X-Forwarded-Proto: https forgé si req.secure/protocol sont http
     const controller = new AuthController(authService);
-    const setCookieValues: string[] = [];
+    const setCookieValues: Array<string | string[]> = [];
     await controller.login(
         { username: "twofaadmin", password: "Strong$Password2026!" },
         {
@@ -1546,9 +1552,9 @@ Deno.test("AuthService & AuthController - confirmTwoFactorSetup atomique/déchif
             secure: false,
             headers: { "x-forwarded-proto": "https" },
         },
-        { header: (_name: string, value: string) => setCookieValues.push(value) }
+        { header: (_name: string, value: string | string[]) => setCookieValues.push(value) }
     );
-    // Challenge 2FA (pas de cookie émis), testons sur logout qui émet toujours le cookie de nettoyage
+    // Challenge 2FA (pas de cookie émis), testons sur logout qui émet toujours les deux cookies de nettoyage
     setCookieValues.length = 0;
     await controller.logout(
         undefined,
@@ -1559,17 +1565,421 @@ Deno.test("AuthService & AuthController - confirmTwoFactorSetup atomique/déchif
             secure: false,
             headers: { "x-forwarded-proto": "https" },
         },
-        { header: (_name: string, value: string) => setCookieValues.push(value) }
+        { header: (_name: string, value: string | string[]) => setCookieValues.push(value) }
     );
     assertEquals(setCookieValues.length, 1);
-    assertEquals(setCookieValues[0]?.includes("; Secure"), false);
+    const httpClearCookies = Array.isArray(setCookieValues[0])
+        ? setCookieValues[0]
+        : [setCookieValues[0] ?? ""];
+    assertEquals(httpClearCookies.length, 2);
+    assertEquals(
+        httpClearCookies.some((c) => c.startsWith(`${AUTH_COOKIE_NAME}=`) && c.includes("Path=/;")),
+        true
+    );
+    assertEquals(
+        httpClearCookies.some(
+            (c) => c.startsWith(`${REFRESH_COOKIE_NAME}=`) && c.includes("Path=/api/auth;")
+        ),
+        true
+    );
+    assertEquals(
+        httpClearCookies.every((c) => !c.includes("; Secure")),
+        true
+    );
 
     setCookieValues.length = 0;
     await controller.logout(
         undefined,
         undefined,
         { ip: "127.0.0.1", protocol: "https", secure: true, headers: {} },
-        { header: (_name: string, value: string) => setCookieValues.push(value) }
+        { setHeader: (_name: string, value: string | string[]) => setCookieValues.push(value) }
     );
-    assertEquals(setCookieValues[0]?.includes("; Secure"), true);
+    const httpsClearCookies = Array.isArray(setCookieValues[0])
+        ? setCookieValues[0]
+        : [setCookieValues[0] ?? ""];
+    assertEquals(httpsClearCookies.length, 2);
+    assertEquals(
+        httpsClearCookies.every((c) => c.includes("; Secure")),
+        true
+    );
+});
+
+function extractCookiePair(setCookies: string[], name: string): string {
+    const match = setCookies.find((entry) => entry.startsWith(`${name}=`));
+    if (!match) {
+        throw new Error(`Cookie '${name}' absent de Set-Cookie: ${JSON.stringify(setCookies)}`);
+    }
+    return match.split(";")[0] ?? "";
+}
+
+function extractRawCookieVal(setCookies: string[], name: string): string {
+    const pair = extractCookiePair(setCookies, name);
+    return decodeURIComponent(pair.slice(name.length + 1));
+}
+
+Deno.test("Refresh Token & Sliding Session - rotation, fenêtre de grâce 30s, détection de réutilisation, erreurs 401/5xx et logout via refresh cookie", async () => {
+    const prevEnv: Record<string, string | undefined> = {
+        JWT_PRIVATE_KEY: Deno.env.get("JWT_PRIVATE_KEY"),
+        JWT_PUBLIC_KEY: Deno.env.get("JWT_PUBLIC_KEY"),
+        BOT_INTERNAL_API_KEY: Deno.env.get("BOT_INTERNAL_API_KEY"),
+        CONFIG_ENCRYPTION_KEY: Deno.env.get("CONFIG_ENCRYPTION_KEY"),
+        JWT_TTL_SECONDS: Deno.env.get("JWT_TTL_SECONDS"),
+        REFRESH_TOKEN_TTL_SECONDS: Deno.env.get("REFRESH_TOKEN_TTL_SECONDS"),
+        WS_PORT: Deno.env.get("WS_PORT"),
+        WS_HOST: Deno.env.get("WS_HOST"),
+        CORS_ORIGIN: Deno.env.get("CORS_ORIGIN"),
+    };
+    Deno.env.set("JWT_PRIVATE_KEY", TEST_AUTH_CONFIG.jwtPrivateKey);
+    Deno.env.set("JWT_PUBLIC_KEY", TEST_AUTH_CONFIG.jwtPublicKey);
+    Deno.env.set("BOT_INTERNAL_API_KEY", TEST_AUTH_CONFIG.botInternalApiKey);
+    Deno.env.set("CONFIG_ENCRYPTION_KEY", TEST_AUTH_CONFIG.configEncryptionKey ?? "");
+    Deno.env.set("JWT_TTL_SECONDS", "900");
+    Deno.env.set("REFRESH_TOKEN_TTL_SECONDS", "2592000");
+    Deno.env.set("WS_PORT", "0");
+    Deno.env.set("WS_HOST", "127.0.0.1");
+    Deno.env.set("CORS_ORIGIN", "http://localhost:5173");
+
+    const usersCol = createInMemoryCollection<UserDocument>("users");
+    const sessionsCol = createInMemoryCollection<UserSessionDocument>("sessions");
+    const logsCol = createInMemoryCollection<SystemLogDocument>("logs");
+    const sysCfgCol = createInMemoryCollection<SystemConfigDocument>("system_configs");
+    const cfgCol = createInMemoryCollection<ConfigDocument>("configs");
+
+    const modelsMap: Record<string, unknown> = {
+        [UserModel.name]: usersCol.model,
+        [UserSessionModel.name]: sessionsCol.model,
+        [SystemLogModel.name]: logsCol.model,
+        [SystemConfigModel.name]: sysCfgCol.model,
+        [ConfigModel.name]: cfgCol.model,
+    };
+    const fakeConnection = {
+        models: modelsMap,
+        model: (name: string) => modelsMap[name],
+    };
+
+    @Global()
+    @Module({
+        providers: [{ provide: getConnectionToken(), useValue: fakeConnection }],
+        exports: [getConnectionToken()],
+    })
+    class FakeRefreshDbModule {}
+
+    @Module({
+        imports: [
+            FakeRefreshDbModule,
+            EventsModule,
+            LogsModule,
+            SystemConfigModule,
+            AuthModule,
+            UsersModule,
+        ],
+        providers: [{ provide: APP_GUARD, useClass: AuthGuard }],
+    })
+    class TestRefreshHttpModule {}
+
+    const app = await NestFactory.create<NestFastifyApplication>(
+        TestRefreshHttpModule,
+        new FastifyAdapter({ trustProxy: ["10.0.0.0/8"], bodyLimit: 1024 * 1024 }),
+        { logger: false }
+    );
+    app.setGlobalPrefix("api");
+    app.useGlobalFilters(new HttpExceptionFilter(app.get(HttpAdapterHost)));
+    app.useGlobalInterceptors(new TransformInterceptor());
+
+    await app.listen(0, "127.0.0.1");
+    const httpServer = app.getHttpServer() as { address(): { port: number } };
+    const baseUrl = `http://127.0.0.1:${httpServer.address().port}/api`;
+    const authService = app.get(AuthService);
+
+    try {
+        // 1. Setup + Login émettent les deux cookies Set-Cookie (HttpOnly, SameSite=Lax, bons Path et Max-Age)
+        const setupRes = await fetch(`${baseUrl}/auth/setup`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: "refreshadmin",
+                password: "Refresh$Password2026!",
+            }),
+        });
+        assertEquals(setupRes.status === 200 || setupRes.status === 201, true);
+        await setupRes.text();
+
+        const loginRes = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: "refreshadmin",
+                password: "Refresh$Password2026!",
+            }),
+        });
+        assertEquals(loginRes.status, 200);
+        const loginCookies = loginRes.headers.getSetCookie();
+        assertEquals(loginCookies.length, 2);
+
+        const accessSetCookie =
+            loginCookies.find((c) => c.startsWith(`${AUTH_COOKIE_NAME}=`)) ?? "";
+        const refreshSetCookie =
+            loginCookies.find((c) => c.startsWith(`${REFRESH_COOKIE_NAME}=`)) ?? "";
+        assertMatch(accessSetCookie, /HttpOnly/);
+        assertMatch(accessSetCookie, /Path=\/;/);
+        assertMatch(accessSetCookie, /SameSite=Lax/);
+        assertMatch(accessSetCookie, /Max-Age=900/);
+        assertMatch(refreshSetCookie, /HttpOnly/);
+        assertMatch(refreshSetCookie, /Path=\/api\/auth;/);
+        assertMatch(refreshSetCookie, /SameSite=Lax/);
+        assertMatch(refreshSetCookie, /Max-Age=2592000/);
+
+        const loginJson = (await loginRes.json()) as {
+            data: {
+                sessionId: string;
+                expiresAt: number;
+                refreshExpiresAt: number;
+                refreshToken?: string;
+                user: { id: string };
+            };
+        };
+        assertEquals(loginJson.data.refreshToken, undefined);
+        assertEquals(loginJson.data.refreshExpiresAt > loginJson.data.expiresAt, true);
+        const sid = loginJson.data.sessionId;
+        const r1 = extractRawCookieVal(loginCookies, REFRESH_COOKIE_NAME);
+        const r1CookiePair = extractCookiePair(loginCookies, REFRESH_COOKIE_NAME);
+
+        // MongoDB TTL expiresAt correspond à l'expiration de session glissante (30j), pas au JWT court (15m)
+        const sessionDoc = sessionsCol.docs.find((s) => s.sessionId === sid);
+        if (!sessionDoc) throw new Error("Session doc introuvable");
+        const initialExpiresAtMs = (sessionDoc.expiresAt as Date).getTime();
+        assertEquals(initialExpiresAtMs > loginJson.data.expiresAt + 20 * 24 * 3600 * 1000, true);
+        assertEquals(sessionDoc.refreshTokenHash !== r1, true);
+        assertMatch(String(sessionDoc.refreshTokenHash ?? ""), /^[0-9a-f]{64}$/);
+        const initialRefreshHash = String(sessionDoc.refreshTokenHash);
+
+        // 2. Refresh valide : rotation du refresh token, même sid, expiration glissante étendue
+        sessionDoc.expiresAt = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+        sessionDoc.refreshExpiresAt = new Date(Date.now() + 10 * 24 * 3600 * 1000);
+        const beforeSlideMs = (sessionDoc.expiresAt as Date).getTime();
+
+        const refreshRes1 = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: r1CookiePair },
+        });
+        assertEquals(refreshRes1.status, 200);
+        const refreshCookies1 = refreshRes1.headers.getSetCookie();
+        assertEquals(refreshCookies1.length, 2);
+        const refreshJson1 = (await refreshRes1.json()) as {
+            data: {
+                authenticated: true;
+                sessionId: string;
+                expiresAt: number;
+                refreshExpiresAt: number;
+                refreshToken?: string;
+            };
+        };
+        assertEquals(refreshJson1.data.authenticated, true);
+        assertEquals(refreshJson1.data.sessionId, sid);
+        assertEquals(refreshJson1.data.refreshToken, undefined);
+        assertEquals(
+            refreshJson1.data.refreshExpiresAt > beforeSlideMs + 15 * 24 * 3600 * 1000,
+            true
+        );
+        const r2 = extractRawCookieVal(refreshCookies1, REFRESH_COOKIE_NAME);
+        const r2CookiePair = extractCookiePair(refreshCookies1, REFRESH_COOKIE_NAME);
+        assertEquals(r2 !== r1, true);
+        assertEquals(sessionDoc.previousRefreshTokenHash, initialRefreshHash);
+        assertEquals(sessionDoc.refreshTokenHash !== initialRefreshHash, true);
+        assertEquals((sessionDoc.expiresAt as Date).getTime(), refreshJson1.data.refreshExpiresAt);
+
+        // 3. Réutilisation concurrente de R1 pendant la fenêtre de grâce (30s) :
+        //    réussit, renvoie un nouvel access token, NE révoque PAS la session,
+        //    et NE renvoie PAS de cookie lotso_refresh_token (ne pas écraser R2 !)
+        const graceRes = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: r1CookiePair },
+        });
+        assertEquals(graceRes.status, 200);
+        const graceCookies = graceRes.headers.getSetCookie();
+        assertEquals(graceCookies.length, 1);
+        assertEquals(graceCookies[0]?.startsWith(`${AUTH_COOKIE_NAME}=`), true);
+        const graceJson = (await graceRes.json()) as {
+            data: { authenticated: true; sessionId: string };
+        };
+        assertEquals(graceJson.data.authenticated, true);
+        assertEquals(graceJson.data.sessionId, sid);
+        assertEquals(await authService.isSessionActive(sid), true);
+
+        // 3b. Course parallèle réelle (Promise.all) sur R2 : une rotation + un hit grâce, aucune révocation
+        const [raceA, raceB] = await Promise.all([
+            fetch(`${baseUrl}/auth/refresh`, { method: "POST", headers: { Cookie: r2CookiePair } }),
+            fetch(`${baseUrl}/auth/refresh`, { method: "POST", headers: { Cookie: r2CookiePair } }),
+        ]);
+        assertEquals(raceA.status, 200);
+        assertEquals(raceB.status, 200);
+        const raceCookiesA = raceA.headers.getSetCookie();
+        const raceCookiesB = raceB.headers.getSetCookie();
+        await raceA.text();
+        await raceB.text();
+        const rotatedCount = [raceCookiesA, raceCookiesB].filter((c) => c.length === 2).length;
+        const graceOnlyCount = [raceCookiesA, raceCookiesB].filter((c) => c.length === 1).length;
+        assertEquals(rotatedCount, 1);
+        assertEquals(graceOnlyCount, 1);
+        const winningCookies = raceCookiesA.length === 2 ? raceCookiesA : raceCookiesB;
+        const r3CookiePair = extractCookiePair(winningCookies, REFRESH_COOKIE_NAME);
+        assertEquals(await authService.isSessionActive(sid), true);
+
+        // 4. Réutilisation de R2 APRÈS expiration de la fenêtre de grâce -> révocation + 401 + clear both cookies
+        sessionDoc.previousRefreshTokenGraceUntil = new Date(Date.now() - 1000);
+        const reuseRes = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: r2CookiePair },
+        });
+        assertEquals(reuseRes.status, 401);
+        const reuseClearCookies = reuseRes.headers.getSetCookie();
+        assertEquals(reuseClearCookies.length, 2);
+        assertEquals(
+            reuseClearCookies.every((c) => c.includes("Max-Age=0")),
+            true
+        );
+        await reuseRes.text();
+        assertEquals(Boolean(sessionDoc.revokedAt), true);
+        assertEquals(sessionDoc.refreshTokenHash, undefined);
+        assertEquals(sessionDoc.previousRefreshTokenHash, undefined);
+        assertEquals(sessionDoc.previousRefreshTokenGraceUntil, undefined);
+        assertEquals(await authService.isSessionActive(sid), false);
+        assertEquals(
+            logsCol.docs.some((l) => l.category === "AUTH_REFRESH_TOKEN_REUSE"),
+            true
+        );
+        // Jamais de raw token dans les logs
+        assertEquals(JSON.stringify(logsCol.docs).includes(r2), false);
+
+        // R3 désormais refusé car session révoquée
+        const afterRevokeRes = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: r3CookiePair },
+        });
+        assertEquals(afterRevokeRes.status, 401);
+        assertEquals(afterRevokeRes.headers.getSetCookie().length, 2);
+        await afterRevokeRes.text();
+
+        // 5. Refresh échoue avec 401 (et clear des deux cookies) pour : manquant, expiré, utilisateur désactivé
+        const missingRes = await fetch(`${baseUrl}/auth/refresh`, { method: "POST" });
+        assertEquals(missingRes.status, 401);
+        assertEquals(missingRes.headers.getSetCookie().length, 2);
+        await missingRes.text();
+
+        const login2 = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: "refreshadmin",
+                password: "Refresh$Password2026!",
+            }),
+        });
+        const login2Cookies = login2.headers.getSetCookie();
+        const login2Json = (await login2.json()) as { data: { sessionId: string } };
+        const session2Doc = sessionsCol.docs.find((s) => s.sessionId === login2Json.data.sessionId);
+        if (!session2Doc) throw new Error("Session 2 introuvable");
+        session2Doc.expiresAt = new Date(Date.now() - 5000);
+        session2Doc.refreshExpiresAt = new Date(Date.now() - 5000);
+
+        const expiredRes = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: extractCookiePair(login2Cookies, REFRESH_COOKIE_NAME) },
+        });
+        assertEquals(expiredRes.status, 401);
+        assertEquals(expiredRes.headers.getSetCookie().length, 2);
+        await expiredRes.text();
+
+        // Utilisateur désactivé -> 401 + session révoquée
+        const login3 = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: "refreshadmin",
+                password: "Refresh$Password2026!",
+            }),
+        });
+        const login3Cookies = login3.headers.getSetCookie();
+        const login3Json = (await login3.json()) as {
+            data: { sessionId: string; user: { id: string } };
+        };
+        const userDoc = usersCol.docs.find((u) => String(u._id) === login3Json.data.user.id);
+        if (!userDoc) throw new Error("User doc introuvable");
+        userDoc.isActive = false;
+
+        const disabledRes = await fetch(`${baseUrl}/auth/refresh`, {
+            method: "POST",
+            headers: { Cookie: extractCookiePair(login3Cookies, REFRESH_COOKIE_NAME) },
+        });
+        assertEquals(disabledRes.status, 401);
+        assertEquals(disabledRes.headers.getSetCookie().length, 2);
+        await disabledRes.text();
+        const session3Doc = sessionsCol.docs.find((s) => s.sessionId === login3Json.data.sessionId);
+        assertEquals(Boolean(session3Doc?.revokedAt), true);
+
+        // Réactiver et tester erreur 5xx -> NE doit PAS effacer les cookies
+        userDoc.isActive = true;
+        const originalFindOne = sessionsCol.model.findOne;
+        sessionsCol.model.findOne = (() => {
+            throw new Error("Simulated transient DB failure");
+        }) as unknown as typeof sessionsCol.model.findOne;
+        try {
+            const err500Res = await fetch(`${baseUrl}/auth/refresh`, {
+                method: "POST",
+                headers: { Cookie: extractCookiePair(login3Cookies, REFRESH_COOKIE_NAME) },
+            });
+            assertEquals(err500Res.status, 500);
+            assertEquals(err500Res.headers.getSetCookie().length, 0);
+            await err500Res.text();
+        } finally {
+            sessionsCol.model.findOne = originalFindOne;
+        }
+
+        // 6. Logout avec UNIQUEMENT le refresh cookie révoque la session et nettoie les deux cookies
+        const login4 = await fetch(`${baseUrl}/auth/login`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                username: "refreshadmin",
+                password: "Refresh$Password2026!",
+            }),
+        });
+        const login4Cookies = login4.headers.getSetCookie();
+        const login4Json = (await login4.json()) as { data: { sessionId: string } };
+        const login4RefreshPair = extractCookiePair(login4Cookies, REFRESH_COOKIE_NAME);
+        assertEquals(await authService.isSessionActive(login4Json.data.sessionId), true);
+
+        const logoutRes = await fetch(`${baseUrl}/auth/logout`, {
+            method: "POST",
+            headers: { Cookie: login4RefreshPair },
+        });
+        assertEquals(logoutRes.status, 200);
+        const logoutCookies = logoutRes.headers.getSetCookie();
+        assertEquals(logoutCookies.length, 2);
+        assertEquals(
+            logoutCookies.some(
+                (c) =>
+                    c.startsWith(`${AUTH_COOKIE_NAME}=`) &&
+                    c.includes("Path=/;") &&
+                    c.includes("Max-Age=0")
+            ),
+            true
+        );
+        assertEquals(
+            logoutCookies.some(
+                (c) =>
+                    c.startsWith(`${REFRESH_COOKIE_NAME}=`) &&
+                    c.includes("Path=/api/auth;") &&
+                    c.includes("Max-Age=0")
+            ),
+            true
+        );
+        await logoutRes.text();
+        assertEquals(await authService.isSessionActive(login4Json.data.sessionId), false);
+    } finally {
+        await app.close();
+        for (const [key, val] of Object.entries(prevEnv)) {
+            if (val !== undefined) Deno.env.set(key, val);
+            else Deno.env.delete(key);
+        }
+    }
 });

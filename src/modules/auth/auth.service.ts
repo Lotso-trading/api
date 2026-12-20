@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import type {
     AuthSessionStatus,
     LoginInput,
@@ -61,7 +61,13 @@ import {
     isMongoDuplicateKeyError,
     mapUserToProfile,
 } from "../../common/utils/user-profile.util.ts";
-import { type ApiAuthConfig, AUTH_COOKIE_NAME, getAuthConfig } from "../../config/env.config.ts";
+import {
+    type ApiAuthConfig,
+    AUTH_COOKIE_NAME,
+    DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
+    getAuthConfig,
+    REFRESH_COOKIE_NAME,
+} from "../../config/env.config.ts";
 import { type UserDocument, UserModel } from "../../database/schemas/user.schema.ts";
 import {
     type UserSessionDocument,
@@ -86,6 +92,7 @@ export interface AuthLoginSuccessResult {
     tokenType: "Bearer";
     accessToken: string;
     expiresAt: number;
+    refreshExpiresAt?: number;
     user: UserProfile;
     twoFactorSetupRequired?: boolean;
 }
@@ -99,7 +106,34 @@ export interface AuthTwoFactorChallengeResult {
 
 export type AuthLoginResult = AuthLoginSuccessResult | AuthTwoFactorChallengeResult;
 export type LoginResult = AuthLoginResult;
-export type SessionStatus = AuthSessionStatus;
+export type AuthSessionStatusWithRefresh = AuthSessionStatus & { refreshExpiresAt?: number };
+export type SessionStatus = AuthSessionStatusWithRefresh;
+
+export interface AuthLoginSuccessWithRefresh {
+    response: AuthLoginSuccessResult;
+    refreshToken: string;
+}
+
+export type AuthLoginWithRefreshResult = AuthLoginSuccessWithRefresh | AuthTwoFactorChallengeResult;
+
+export interface RefreshSessionResponseBody {
+    authenticated: true;
+    setupRequired: false;
+    role: "dashboard";
+    userRole: UserRole;
+    sessionId: string;
+    user: UserProfile;
+    expiresAt: number;
+    refreshExpiresAt: number;
+    twoFactorSetupRequired: boolean;
+}
+
+export interface RefreshSessionResult {
+    accessToken: string;
+    refreshToken: string | null;
+    rotated: boolean;
+    response: RefreshSessionResponseBody;
+}
 
 export interface PublicKeyMetadata {
     algorithm: JwtAsymmetricAlgorithm;
@@ -128,6 +162,7 @@ interface CachedSessionEntry {
     active: boolean;
     userId: string;
     expiresAtMs: number;
+    refreshExpiresAtMs?: number;
     cachedAtMs: number;
     lastSeenUpdateMs: number;
 }
@@ -143,6 +178,25 @@ const SESSION_CACHE_TTL_MS = 15_000;
 const MAX_SESSION_CACHE_SIZE = 2000;
 const LAST_SEEN_UPDATE_INTERVAL_MS = 60_000;
 const BOT_HMAC_REPLAY_WINDOW_MS = 60_000;
+const REFRESH_TOKEN_GRACE_MS = 30_000;
+
+function toBase64Url(bytes: Uint8Array): string {
+    let binary = "";
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i] ?? 0);
+    }
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function generateOpaqueRefreshToken(): string {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    return toBase64Url(bytes);
+}
+
+function hashRefreshToken(rawToken: string): string {
+    return createHash("sha256").update(rawToken).digest("hex");
+}
 
 function extractCanonicalBotPath(rawUrl?: string): string {
     const trimmed = rawUrl?.trim() || "/";
@@ -311,6 +365,17 @@ export class AuthService implements OnModuleInit {
         return this.config.jwtTtlSeconds;
     }
 
+    getRefreshCookieTtlSeconds(): number {
+        const configured = this.config.refreshTokenTtlSeconds;
+        return Number.isFinite(configured) && configured > 0
+            ? configured
+            : DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+    }
+
+    private getSessionTtlSeconds(): number {
+        return Math.max(this.config.jwtTtlSeconds, this.getRefreshCookieTtlSeconds());
+    }
+
     isCookieSecure(isHttpsRequest: boolean): boolean {
         if (this.config.cookieSecure === "auto") {
             return isHttpsRequest;
@@ -318,11 +383,17 @@ export class AuthService implements OnModuleInit {
         return this.config.cookieSecure;
     }
 
-    buildAuthCookieHeader(token: string, maxAgeSeconds: number, isHttpsRequest: boolean): string {
+    private formatCookieHeader(
+        name: string,
+        value: string,
+        path: string,
+        maxAgeSeconds: number,
+        isHttpsRequest: boolean
+    ): string {
         const parts = [
-            `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+            `${name}=${encodeURIComponent(value)}`,
             "HttpOnly",
-            "Path=/",
+            `Path=${path}`,
             "SameSite=Lax",
             `Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`,
         ];
@@ -333,6 +404,24 @@ export class AuthService implements OnModuleInit {
             parts.push("Secure");
         }
         return parts.join("; ");
+    }
+
+    buildAuthCookieHeader(token: string, maxAgeSeconds: number, isHttpsRequest: boolean): string {
+        return this.formatCookieHeader(AUTH_COOKIE_NAME, token, "/", maxAgeSeconds, isHttpsRequest);
+    }
+
+    buildRefreshCookieHeader(
+        token: string,
+        maxAgeSeconds: number,
+        isHttpsRequest: boolean
+    ): string {
+        return this.formatCookieHeader(
+            REFRESH_COOKIE_NAME,
+            token,
+            "/api/auth",
+            maxAgeSeconds,
+            isHttpsRequest
+        );
     }
 
     private pruneAttempts(now: number): void {
@@ -410,7 +499,7 @@ export class AuthService implements OnModuleInit {
         userDoc: Record<string, unknown>,
         meta?: RequestSessionMetadata,
         options?: { twoFactorSetupRequired?: boolean }
-    ): Promise<AuthLoginSuccessResult> {
+    ): Promise<AuthLoginSuccessWithRefresh> {
         const { userModel, sessionModel } = this.requireDatabaseModels();
         const profile = mapUserToProfile(userDoc);
         const userId = profile.id;
@@ -431,8 +520,12 @@ export class AuthService implements OnModuleInit {
             nowSec
         );
 
+        const refreshToken = generateOpaqueRefreshToken();
+        const refreshTokenHash = hashRefreshToken(refreshToken);
+        const sessionTtlSeconds = this.getSessionTtlSeconds();
         const nowDate = new Date(nowSec * 1000);
-        const expiresAtDate = new Date(expiresAt);
+        const refreshExpiresAtMs = (nowSec + sessionTtlSeconds) * 1000;
+        const refreshExpiresAtDate = new Date(refreshExpiresAtMs);
 
         await sessionModel.create({
             sessionId,
@@ -441,7 +534,9 @@ export class AuthService implements OnModuleInit {
             ipAddress: meta?.ipAddress?.trim() || null,
             userAgent: meta?.userAgent?.trim().slice(0, 512) || null,
             lastSeenAt: nowDate,
-            expiresAt: expiresAtDate,
+            expiresAt: refreshExpiresAtDate,
+            refreshExpiresAt: refreshExpiresAtDate,
+            refreshTokenHash,
             revokedAt: null,
         });
 
@@ -461,7 +556,8 @@ export class AuthService implements OnModuleInit {
         this.setCachedSession(sessionId, {
             active: true,
             userId,
-            expiresAtMs: expiresAt,
+            expiresAtMs: refreshExpiresAtMs,
+            refreshExpiresAtMs,
             cachedAtMs: Date.now(),
             lastSeenUpdateMs: Date.now(),
         });
@@ -472,16 +568,20 @@ export class AuthService implements OnModuleInit {
         };
 
         return {
-            authenticated: true,
-            requiresTwoFactor: false,
-            role: "dashboard",
-            userRole: updatedProfile.role,
-            sessionId,
-            tokenType: "Bearer",
-            accessToken: token,
-            expiresAt,
-            user: updatedProfile,
-            ...(options?.twoFactorSetupRequired ? { twoFactorSetupRequired: true } : {}),
+            refreshToken,
+            response: {
+                authenticated: true,
+                requiresTwoFactor: false,
+                role: "dashboard",
+                userRole: updatedProfile.role,
+                sessionId,
+                tokenType: "Bearer",
+                accessToken: token,
+                expiresAt,
+                refreshExpiresAt: refreshExpiresAtMs,
+                user: updatedProfile,
+                ...(options?.twoFactorSetupRequired ? { twoFactorSetupRequired: true } : {}),
+            },
         };
     }
 
@@ -631,6 +731,13 @@ export class AuthService implements OnModuleInit {
         dto: SetupAdminInput,
         meta?: RequestSessionMetadata
     ): Promise<AuthLoginSuccessResult> {
+        return (await this.setupInitialAdminWithRefresh(dto, meta)).response;
+    }
+
+    async setupInitialAdminWithRefresh(
+        dto: SetupAdminInput,
+        meta?: RequestSessionMetadata
+    ): Promise<AuthLoginSuccessWithRefresh> {
         return await this.withSetupLock(async () => {
             const { userModel } = this.requireDatabaseModels();
 
@@ -679,24 +786,32 @@ export class AuthService implements OnModuleInit {
                 throw err;
             }
 
-            const result = await this.createSessionAndSignJwt(createdDoc, meta);
+            const created = await this.createSessionAndSignJwt(createdDoc, meta);
             await this.safeRecordLog({
                 level: "INFO",
                 source: "AUTH",
                 category: "AUTH_SETUP_ADMIN",
-                message: `Compte administrateur initial '${result.user.username}' configuré`,
-                actorUserId: result.user.id,
-                actorUsername: result.user.username,
+                message: `Compte administrateur initial '${created.response.user.username}' configuré`,
+                actorUserId: created.response.user.id,
+                actorUsername: created.response.user.username,
                 details: {
                     ipAddress: meta?.ipAddress ?? undefined,
-                    sessionId: result.sessionId,
+                    sessionId: created.response.sessionId,
                 },
             });
-            return result;
+            return created;
         });
     }
 
     async login(dto: LoginInput, meta?: RequestSessionMetadata): Promise<AuthLoginResult> {
+        const result = await this.loginWithRefresh(dto, meta);
+        return "response" in result ? result.response : result;
+    }
+
+    async loginWithRefresh(
+        dto: LoginInput,
+        meta?: RequestSessionMetadata
+    ): Promise<AuthLoginWithRefreshResult> {
         const { userModel } = this.requireDatabaseModels();
         const now = Date.now();
         const clientIp = meta?.ipAddress?.trim() || "unknown";
@@ -813,12 +928,12 @@ export class AuthService implements OnModuleInit {
             level: "INFO",
             source: "AUTH",
             category: "AUTH_LOGIN_SUCCESS",
-            message: `Connexion réussie de '${username}' (${sessionResult.userRole})`,
+            message: `Connexion réussie de '${username}' (${sessionResult.response.userRole})`,
             actorUserId: userId,
             actorUsername: username,
             details: {
                 ipAddress: clientIp,
-                sessionId: sessionResult.sessionId,
+                sessionId: sessionResult.response.sessionId,
                 ...(twoFactorSetupRequired ? { twoFactorSetupRequired: true } : {}),
             },
         });
@@ -829,6 +944,13 @@ export class AuthService implements OnModuleInit {
         dto: VerifyTwoFactorInput,
         meta?: RequestSessionMetadata
     ): Promise<AuthLoginSuccessResult> {
+        return (await this.verifyTwoFactorLoginWithRefresh(dto, meta)).response;
+    }
+
+    async verifyTwoFactorLoginWithRefresh(
+        dto: VerifyTwoFactorInput,
+        meta?: RequestSessionMetadata
+    ): Promise<AuthLoginSuccessWithRefresh> {
         const { userModel } = this.requireDatabaseModels();
         const now = Date.now();
         const clientIp = meta?.ipAddress?.trim() || "unknown";
@@ -892,16 +1014,264 @@ export class AuthService implements OnModuleInit {
             source: "AUTH",
             category: verification.usedBackupCode ? "AUTH_2FA_BACKUP_USED" : "AUTH_2FA_SUCCESS",
             message: verification.usedBackupCode
-                ? `Connexion 2FA via code de secours pour '${result.user.username}'`
-                : `Connexion 2FA TOTP réussie pour '${result.user.username}'`,
-            actorUserId: result.user.id,
-            actorUsername: result.user.username,
+                ? `Connexion 2FA via code de secours pour '${result.response.user.username}'`
+                : `Connexion 2FA TOTP réussie pour '${result.response.user.username}'`,
+            actorUserId: result.response.user.id,
+            actorUsername: result.response.user.username,
             details: {
                 ipAddress: clientIp,
-                sessionId: result.sessionId,
+                sessionId: result.response.sessionId,
             },
         });
         return result;
+    }
+
+    private async revokeSessionByIdUnsetRefresh(
+        sessionId: string,
+        userId: string,
+        nowDate: Date
+    ): Promise<void> {
+        if (this.sessionModel) {
+            await this.sessionModel
+                .updateOne(
+                    { sessionId },
+                    {
+                        $set: { revokedAt: nowDate },
+                        $unset: {
+                            refreshTokenHash: "",
+                            previousRefreshTokenHash: "",
+                            previousRefreshTokenGraceUntil: "",
+                        },
+                    }
+                )
+                .exec();
+        }
+        this.markSessionRevokedInCache(sessionId, userId);
+    }
+
+    private async issueRefreshedAccessJwt(
+        userDoc: Record<string, unknown>,
+        sessionId: string,
+        refreshExpiresAtMs: number,
+        nowSec: number
+    ): Promise<{
+        accessToken: string;
+        response: RefreshSessionResponseBody;
+    }> {
+        const user = mapUserToProfile(userDoc);
+        const keyPair = await this.ensureKeyPairLoaded();
+        const { token: accessToken, expiresAt } = await signDashboardJwt(
+            keyPair,
+            this.config.jwtTtlSeconds,
+            {
+                sub: user.id,
+                username: user.username,
+                userRole: user.role,
+                sid: sessionId,
+                jti: crypto.randomUUID(),
+            },
+            nowSec
+        );
+        const twoFactorSetupRequired =
+            user.role === "ADMIN" && user.twoFactorEnabled !== true
+                ? await this.isAdminTwoFactorRequired()
+                : false;
+
+        return {
+            accessToken,
+            response: {
+                authenticated: true,
+                setupRequired: false,
+                role: "dashboard",
+                userRole: user.role,
+                sessionId,
+                user,
+                expiresAt,
+                refreshExpiresAt: refreshExpiresAtMs,
+                twoFactorSetupRequired,
+            },
+        };
+    }
+
+    private async handlePreviousRefreshToken(
+        sessionDoc: Record<string, unknown>,
+        userDoc: Record<string, unknown>,
+        nowMs: number,
+        meta?: RequestSessionMetadata
+    ): Promise<RefreshSessionResult> {
+        const { sessionModel } = this.requireDatabaseModels();
+        const sessionId = String(sessionDoc.sessionId ?? "");
+        const userId = String(sessionDoc.userId ?? "");
+        const nowDate = new Date(nowMs);
+        const graceUntilMs = sessionDoc.previousRefreshTokenGraceUntil
+            ? toMs(sessionDoc.previousRefreshTokenGraceUntil, 0)
+            : 0;
+
+        if (graceUntilMs >= nowMs) {
+            await sessionModel
+                .updateOne({ sessionId, revokedAt: null }, { $set: { lastSeenAt: nowDate } })
+                .exec();
+            const sessionExpiresAtMs = toMs(sessionDoc.expiresAt, nowMs);
+            const refreshExpiresAtMs = sessionDoc.refreshExpiresAt
+                ? toMs(sessionDoc.refreshExpiresAt, sessionExpiresAtMs)
+                : sessionExpiresAtMs;
+            const issued = await this.issueRefreshedAccessJwt(
+                userDoc,
+                sessionId,
+                refreshExpiresAtMs,
+                Math.floor(nowMs / 1000)
+            );
+            return {
+                accessToken: issued.accessToken,
+                refreshToken: null,
+                rotated: false,
+                response: issued.response,
+            };
+        }
+
+        // Fenêtre de grâce dépassée : réutilisation suspectée -> révocation immédiate de la session
+        await this.revokeSessionByIdUnsetRefresh(sessionId, userId, nowDate);
+        await this.safeRecordLog({
+            level: "WARN",
+            source: "AUTH",
+            category: "AUTH_REFRESH_TOKEN_REUSE",
+            message: "Session révoquée suite à la réutilisation d'un refresh token expiré",
+            actorUserId: userId,
+            actorUsername: String(userDoc.username ?? ""),
+            details: {
+                sessionId,
+                ipAddress: meta?.ipAddress ?? undefined,
+            },
+        });
+        throw new UnauthorizedException(
+            "Session révoquée (réutilisation de refresh token détectée)"
+        );
+    }
+
+    async refreshSession(
+        rawRefreshToken?: string | null,
+        meta?: RequestSessionMetadata
+    ): Promise<RefreshSessionResult> {
+        const { userModel, sessionModel } = this.requireDatabaseModels();
+        const trimmed = rawRefreshToken?.trim() ?? "";
+        if (!trimmed) {
+            throw new UnauthorizedException("Refresh token manquant");
+        }
+
+        const tokenHash = hashRefreshToken(trimmed);
+        const nowMs = Date.now();
+        const nowSec = Math.floor(nowMs / 1000);
+        const nowDate = new Date(nowMs);
+
+        const session = (await sessionModel
+            .findOne({
+                $or: [{ refreshTokenHash: tokenHash }, { previousRefreshTokenHash: tokenHash }],
+            })
+            .lean()
+            .exec()) as Record<string, unknown> | null;
+
+        if (!session || session.revokedAt) {
+            throw new UnauthorizedException("Session invalide ou expirée");
+        }
+
+        const sessionExpiresAtMs = toMs(session.expiresAt, 0);
+        const refreshExpiresAtMs = session.refreshExpiresAt
+            ? toMs(session.refreshExpiresAt, sessionExpiresAtMs)
+            : sessionExpiresAtMs;
+        if (sessionExpiresAtMs <= nowMs || refreshExpiresAtMs <= nowMs) {
+            throw new UnauthorizedException("Session invalide ou expirée");
+        }
+
+        const sessionId = String(session.sessionId ?? "");
+        const userId = String(session.userId ?? "");
+        const userDoc = (await userModel.findById(userId).lean().exec()) as Record<
+            string,
+            unknown
+        > | null;
+        if (!userDoc || userDoc.isActive === false) {
+            await this.revokeSessionByIdUnsetRefresh(sessionId, userId, nowDate);
+            throw new UnauthorizedException("Compte utilisateur invalide ou désactivé");
+        }
+
+        // Cas A : jeton courant -> rotation atomique avec fenêtre de grâce de 30s et expiration glissante
+        if (session.refreshTokenHash === tokenHash) {
+            const newRefreshToken = generateOpaqueRefreshToken();
+            const newRefreshTokenHash = hashRefreshToken(newRefreshToken);
+            const sessionTtlSeconds = this.getSessionTtlSeconds();
+            const nextRefreshExpiresAtMs = (nowSec + sessionTtlSeconds) * 1000;
+            const nextRefreshExpiresAtDate = new Date(nextRefreshExpiresAtMs);
+            const graceUntilDate = new Date(nowMs + REFRESH_TOKEN_GRACE_MS);
+
+            const updated = (await sessionModel
+                .findOneAndUpdate(
+                    {
+                        sessionId,
+                        refreshTokenHash: tokenHash,
+                        revokedAt: null,
+                        expiresAt: { $gt: nowDate },
+                    },
+                    {
+                        $set: {
+                            previousRefreshTokenHash: tokenHash,
+                            previousRefreshTokenGraceUntil: graceUntilDate,
+                            refreshTokenHash: newRefreshTokenHash,
+                            lastSeenAt: nowDate,
+                            expiresAt: nextRefreshExpiresAtDate,
+                            refreshExpiresAt: nextRefreshExpiresAtDate,
+                        },
+                    },
+                    { returnDocument: "after" }
+                )
+                .lean()
+                .exec()) as Record<string, unknown> | null;
+
+            if (!updated) {
+                // Course concurrente au moment exact de la rotation : relire une fois la session
+                const latestSession = (await sessionModel
+                    .findOne({ sessionId })
+                    .lean()
+                    .exec()) as Record<string, unknown> | null;
+                if (
+                    !latestSession ||
+                    latestSession.revokedAt ||
+                    toMs(latestSession.expiresAt, 0) <= nowMs
+                ) {
+                    throw new UnauthorizedException("Session invalide ou expirée");
+                }
+                if (latestSession.previousRefreshTokenHash === tokenHash) {
+                    return await this.handlePreviousRefreshToken(
+                        latestSession,
+                        userDoc,
+                        nowMs,
+                        meta
+                    );
+                }
+                throw new UnauthorizedException("Session invalide ou expirée");
+            }
+
+            // Invalide le cache pour que le prochain isSessionActive lise l'état fraîchement étendu
+            this.sessionCache.delete(sessionId);
+
+            const issued = await this.issueRefreshedAccessJwt(
+                userDoc,
+                sessionId,
+                nextRefreshExpiresAtMs,
+                nowSec
+            );
+            return {
+                accessToken: issued.accessToken,
+                refreshToken: newRefreshToken,
+                rotated: true,
+                response: issued.response,
+            };
+        }
+
+        // Cas B : jeton précédent (onglet concurrent dans les 30s, sinon réutilisation suspectée)
+        if (session.previousRefreshTokenHash === tokenHash) {
+            return await this.handlePreviousRefreshToken(session, userDoc, nowMs, meta);
+        }
+
+        throw new UnauthorizedException("Session invalide ou expirée");
     }
 
     async isSessionActive(sessionId: string): Promise<boolean> {
@@ -939,6 +1309,9 @@ export class AuthService implements OnModuleInit {
 
         const userId = String(sessionDoc.userId ?? "");
         const expiresAtMs = toMs(sessionDoc.expiresAt, 0);
+        const refreshExpiresAtMs = sessionDoc.refreshExpiresAt
+            ? toMs(sessionDoc.refreshExpiresAt, expiresAtMs)
+            : expiresAtMs;
         if (sessionDoc.revokedAt || expiresAtMs <= now) {
             this.markSessionRevokedInCache(cleanSid, userId);
             return false;
@@ -970,6 +1343,7 @@ export class AuthService implements OnModuleInit {
             active: true,
             userId,
             expiresAtMs,
+            refreshExpiresAtMs,
             cachedAtMs: now,
             lastSeenUpdateMs: nextLastSeenUpdateMs,
         });
@@ -1029,7 +1403,17 @@ export class AuthService implements OnModuleInit {
 
         if (!existing.revokedAt) {
             await sessionModel
-                .updateOne({ sessionId: cleanSid, userId }, { $set: { revokedAt: new Date() } })
+                .updateOne(
+                    { sessionId: cleanSid, userId },
+                    {
+                        $set: { revokedAt: new Date() },
+                        $unset: {
+                            refreshTokenHash: "",
+                            previousRefreshTokenHash: "",
+                            previousRefreshTokenGraceUntil: "",
+                        },
+                    }
+                )
                 .exec();
         }
         this.markSessionRevokedInCache(cleanSid, userId);
@@ -1060,7 +1444,14 @@ export class AuthService implements OnModuleInit {
         }
 
         const res = await sessionModel
-            .updateMany(filter, { $set: { revokedAt: new Date() } })
+            .updateMany(filter, {
+                $set: { revokedAt: new Date() },
+                $unset: {
+                    refreshTokenHash: "",
+                    previousRefreshTokenHash: "",
+                    previousRefreshTokenGraceUntil: "",
+                },
+            })
             .exec();
 
         for (const [sid, entry] of Array.from(this.sessionCache.entries())) {
@@ -1096,7 +1487,17 @@ export class AuthService implements OnModuleInit {
         }
 
         const res = await this.sessionModel
-            .updateMany({ userId, revokedAt: null }, { $set: { revokedAt: new Date() } })
+            .updateMany(
+                { userId, revokedAt: null },
+                {
+                    $set: { revokedAt: new Date() },
+                    $unset: {
+                        refreshTokenHash: "",
+                        previousRefreshTokenHash: "",
+                        previousRefreshTokenGraceUntil: "",
+                    },
+                }
+            )
             .exec();
 
         for (const [sid, entry] of Array.from(this.sessionCache.entries())) {
@@ -1123,17 +1524,27 @@ export class AuthService implements OnModuleInit {
         cookieHeader?: string,
         meta?: RequestSessionMetadata
     ): Promise<{ authenticated: false }> {
-        const token =
+        const accessToken =
             extractBearerToken(authorizationHeader) ??
             extractCookieValue(cookieHeader, AUTH_COOKIE_NAME);
-        if (token) {
-            const payload = await this.verifyDashboardToken(token);
+        const rawRefreshToken = extractCookieValue(cookieHeader, REFRESH_COOKIE_NAME);
+        const nowDate = new Date();
+
+        if (accessToken) {
+            const payload = await this.verifyDashboardToken(accessToken);
             if (payload) {
                 if (this.sessionModel) {
                     await this.sessionModel
                         .updateOne(
                             { sessionId: payload.sid, userId: payload.sub, revokedAt: null },
-                            { $set: { revokedAt: new Date() } }
+                            {
+                                $set: { revokedAt: nowDate },
+                                $unset: {
+                                    refreshTokenHash: "",
+                                    previousRefreshTokenHash: "",
+                                    previousRefreshTokenGraceUntil: "",
+                                },
+                            }
                         )
                         .exec();
                 }
@@ -1150,8 +1561,54 @@ export class AuthService implements OnModuleInit {
                         ipAddress: meta?.ipAddress ?? undefined,
                     },
                 });
+                return { authenticated: false };
             }
         }
+
+        if (rawRefreshToken?.trim() && this.sessionModel) {
+            const tokenHash = hashRefreshToken(rawRefreshToken.trim());
+            const revokedSession = (await this.sessionModel
+                .findOneAndUpdate(
+                    {
+                        $or: [
+                            { refreshTokenHash: tokenHash },
+                            { previousRefreshTokenHash: tokenHash },
+                        ],
+                        revokedAt: null,
+                    },
+                    {
+                        $set: { revokedAt: nowDate },
+                        $unset: {
+                            refreshTokenHash: "",
+                            previousRefreshTokenHash: "",
+                            previousRefreshTokenGraceUntil: "",
+                        },
+                    },
+                    { returnDocument: "before" }
+                )
+                .lean()
+                .exec()) as Record<string, unknown> | null;
+
+            if (revokedSession) {
+                const revokedSid = String(revokedSession.sessionId ?? "");
+                const revokedUserId = String(revokedSession.userId ?? "");
+                if (revokedSid) {
+                    this.markSessionRevokedInCache(revokedSid, revokedUserId);
+                }
+                await this.safeRecordLog({
+                    level: "INFO",
+                    source: "AUTH",
+                    category: "AUTH_LOGOUT",
+                    message: "Déconnexion via refresh token",
+                    actorUserId: revokedUserId,
+                    details: {
+                        sessionId: revokedSid,
+                        ipAddress: meta?.ipAddress ?? undefined,
+                    },
+                });
+            }
+        }
+
         return { authenticated: false };
     }
 
@@ -1448,7 +1905,7 @@ export class AuthService implements OnModuleInit {
     async verifyRequestSession(
         authorizationHeader?: string,
         cookieHeader?: string
-    ): Promise<AuthSessionStatus> {
+    ): Promise<AuthSessionStatusWithRefresh> {
         const setupRequired =
             this.userModel && this.sessionModel
                 ? (await this.getSetupStatus()).setupRequired
@@ -1487,6 +1944,8 @@ export class AuthService implements OnModuleInit {
             user.role === "ADMIN" && user.twoFactorEnabled !== true
                 ? await this.isAdminTwoFactorRequired()
                 : false;
+        const cachedSession = this.sessionCache.get(payload.sid);
+        const refreshExpiresAt = cachedSession?.refreshExpiresAtMs;
         return {
             authenticated: true,
             setupRequired: false,
@@ -1496,6 +1955,7 @@ export class AuthService implements OnModuleInit {
             sessionId: payload.sid,
             user,
             expiresAt: payload.exp * 1000,
+            ...(refreshExpiresAt !== undefined ? { refreshExpiresAt } : {}),
         };
     }
 }
