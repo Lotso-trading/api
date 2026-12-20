@@ -57,7 +57,10 @@ function calcRoiPercent(pnl: number, invested: number): number {
 }
 
 function toMs(raw: unknown): number {
-    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    if (typeof raw === "number" && Number.isFinite(raw)) {
+        if (raw <= 0) return 0;
+        return raw < 100_000_000_000 ? raw * 1000 : raw;
+    }
     if (raw instanceof Date) return raw.getTime();
     if (typeof raw === "string") {
         const parsed = Date.parse(raw);
@@ -70,14 +73,18 @@ function resolveRejectionCategoryWithExtensions(reason?: string): RejectionCateg
     if (reason?.startsWith("HORIZON_TROP_LOINTAIN")) {
         return "RISK_LIMITS";
     }
-    if (reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF")) {
+    if (
+        reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF") ||
+        reason?.startsWith("SPREAD_EXCESSIF") ||
+        reason?.startsWith("LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE")
+    ) {
         return "SLIPPAGE";
     }
     return classifyRejectionCategory(reason);
 }
 
 function makeMarketOutcomeKey(conditionId: string, outcomeLabel?: string): string {
-    return `${conditionId}::${(outcomeLabel || "Yes").trim().toLowerCase()}`;
+    return `${conditionId.trim().toLowerCase()}::${(outcomeLabel || "Yes").trim().toLowerCase()}`;
 }
 
 function makeWhaleBucketKey(
@@ -85,7 +92,7 @@ function makeWhaleBucketKey(
     conditionId: string,
     outcomeLabel?: string
 ): string {
-    return `${targetAddress.toLowerCase()}::${conditionId}::${(outcomeLabel || "Yes").trim().toLowerCase()}`;
+    return `${targetAddress.trim().toLowerCase()}::${makeMarketOutcomeKey(conditionId, outcomeLabel)}`;
 }
 
 interface MarketResolutionSnapshot {

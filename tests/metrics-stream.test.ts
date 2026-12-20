@@ -371,3 +371,70 @@ Deno.test("MetricsService - utilise le streaming cursor sans matérialiser whale
     service.onModuleDestroy();
     await cache.onModuleDestroy();
 });
+
+Deno.test("buildPerformanceDashboardsStreaming - résout le PnL baleine avec casse conditionId différente et timestamps en secondes", async () => {
+    const nowSec = Math.floor(Date.UTC(2026, 11, 20, 14, 0, 0) / 1000);
+    const nowMs = nowSec * 1000;
+    const whaleTrades: TimelineWhaleTradeDoc[] = [
+        {
+            detectedTradeId: "wt-case-1",
+            targetAddress: "0xWhaleA",
+            conditionId: "0xAbCdEf",
+            outcomeLabel: "Yes",
+            side: "BUY",
+            price: 0.5,
+            sizeShares: 100,
+            sizeUsdc: 50,
+            detectedAt: nowSec - 3600,
+            botAction: "REJECTED",
+            resolutionStatus: "OPEN",
+        },
+    ];
+    const closedPositions: TimelinePositionDoc[] = [
+        {
+            conditionId: "0xabcdef",
+            outcomeLabel: "Yes",
+            status: "CLOSED",
+            closeReason: "RESOLVED_WIN",
+            totalShares: 10,
+            settledPayoutUsdc: 10,
+            realizedPnlUsdc: 5,
+            closedAt: nowSec - 600,
+        },
+    ];
+    const res = await buildPerformanceDashboardsStreaming({
+        targets: [{ address: "0xWhaleA", alias: "Alpha" }],
+        filledTrades: [],
+        legacyRejectedTrades: [],
+        closedPositions,
+        openPositions: [],
+        initialCapital: 100,
+        nowMs,
+        queries: [
+            {
+                key: "all",
+                query: { period: "ALL", targetAddress: "ALL", maxPoints: 200, maxMarkers: 60 },
+            },
+        ],
+        openPass1WhaleCursor: () =>
+            toAsyncIterable<StreamPass1WhaleTradeDoc>(
+                whaleTrades.map((wt) => ({
+                    detectedTradeId: wt.detectedTradeId,
+                    botAction: wt.botAction,
+                    targetAddress: wt.targetAddress,
+                    conditionId: wt.conditionId,
+                    outcomeLabel: wt.outcomeLabel,
+                    side: wt.side,
+                    price: wt.price,
+                    detectedAt: wt.detectedAt,
+                    resolutionStatus: wt.resolutionStatus,
+                }))
+            ),
+        openPass2WhaleCursor: () => toAsyncIterable(whaleTrades),
+    });
+
+    const snap = res.snapshots.get("all");
+    assertExists(snap);
+    assertEquals(snap.whaleBreakdown[0]?.whalePnlUsdc, 50);
+    assertEquals(snap.series[snap.series.length - 1]?.whalePnlUsdc, 50);
+});

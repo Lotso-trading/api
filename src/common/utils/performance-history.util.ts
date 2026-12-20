@@ -12,7 +12,11 @@ function resolveRejectionCategoryWithExtensions(reason?: string): RejectionCateg
     if (reason?.startsWith("HORIZON_TROP_LOINTAIN")) {
         return "RISK_LIMITS";
     }
-    if (reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF")) {
+    if (
+        reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF") ||
+        reason?.startsWith("SPREAD_EXCESSIF") ||
+        reason?.startsWith("LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE")
+    ) {
         return "SLIPPAGE";
     }
     return classifyRejectionCategory(reason);

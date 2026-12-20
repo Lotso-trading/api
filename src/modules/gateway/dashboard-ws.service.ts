@@ -15,9 +15,11 @@ import {
     Injectable,
     type OnModuleDestroy,
     type OnModuleInit,
+    Optional,
 } from "@nestjs/common";
 import { z } from "zod";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
+import { OfficialWhalePnlQuerySchema } from "../../common/utils/whale-snapshots.util.ts";
 import { BotConfigService } from "../config/config.service.ts";
 import { PerformanceHistoryQuerySchema } from "../metrics/metrics.controller.ts";
 import { type GlobalMetrics, MetricsService } from "../metrics/metrics.service.ts";
@@ -29,6 +31,7 @@ import { PositionsService } from "../positions/positions.service.ts";
 import { SystemService } from "../system/system.service.ts";
 import { TargetsService } from "../targets/targets.service.ts";
 import { TradesService } from "../trades/trades.service.ts";
+import { WhaleTradesService } from "../whale-trades/whale-trades.service.ts";
 import { EventsGateway } from "./events.gateway.ts";
 
 const TargetIdPayloadSchema = z.object({
@@ -102,7 +105,9 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
         private readonly targetsService: TargetsService,
         private readonly positionsService: PositionsService,
         private readonly tradesService: TradesService,
-        private readonly configService: BotConfigService
+        private readonly configService: BotConfigService,
+        @Optional()
+        private readonly whaleTradesService?: WhaleTradesService
     ) {}
 
     onModuleInit(): void {
@@ -192,6 +197,23 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
         this.eventsGateway.registerRpcHandler("metrics:period-summary", async (raw) => {
             const query = PeriodSummaryQuerySchema.parse(raw ?? {});
             return await this.metricsService.getPeriodSummary(query);
+        });
+
+        // --- Snapshots Officiels Baleines ---
+        this.eventsGateway.registerRpcHandler("whale-snapshots:official-pnl", async (raw) => {
+            const query = OfficialWhalePnlQuerySchema.parse(raw ?? {});
+            if (!this.whaleTradesService) {
+                return {
+                    period: query.period,
+                    targetAddress: query.targetAddress,
+                    timeRange: { min: Date.now() - 3_600_000, max: Date.now() },
+                    totalWhalesWithData: 0,
+                    lastSyncedAt: null,
+                    series: [],
+                    whales: [],
+                };
+            }
+            return await this.whaleTradesService.getOfficialWhalePnl(query);
         });
 
         // --- Cibles (Targets / Baleines) ---

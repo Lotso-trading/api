@@ -7,8 +7,15 @@ import {
 } from "@lotso-trading/shared";
 import { Body, Controller, Get, Post, Query } from "@nestjs/common";
 import { z } from "zod";
-import { AllowedRoles } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
+import {
+    type BatchWhaleSnapshotsInput,
+    BatchWhaleSnapshotsInputSchema,
+    type OfficialWhalePnlQuery,
+    OfficialWhalePnlQuerySchema,
+    type OfficialWhalePnlResponse,
+} from "../../common/utils/whale-snapshots.util.ts";
 import { WhaleTradesService } from "./whale-trades.service.ts";
 
 const ExtendedWhaleTradeSchema = WhaleTradeSchema.extend({
@@ -49,5 +56,23 @@ export class WhaleTradesController {
         body: BatchWhaleTradeResolutionsInput
     ): Promise<{ updatedCount: number }> {
         return await this.whaleTradesService.syncResolutions(body);
+    }
+
+    @AllowedRoles("bot")
+    @Post("snapshots")
+    async recordSnapshots(
+        @Body(new ZodValidationPipe(BatchWhaleSnapshotsInputSchema))
+        body: BatchWhaleSnapshotsInput
+    ): Promise<{ upsertedCount: number; modifiedCount: number }> {
+        return await this.whaleTradesService.recordSnapshots(body);
+    }
+
+    @Public()
+    @Get("official-pnl")
+    async getOfficialWhalePnl(
+        @Query(new ZodValidationPipe(OfficialWhalePnlQuerySchema))
+        query: OfficialWhalePnlQuery
+    ): Promise<OfficialWhalePnlResponse> {
+        return await this.whaleTradesService.getOfficialWhalePnl(query);
     }
 }
