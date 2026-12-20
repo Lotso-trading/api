@@ -1,14 +1,16 @@
 import {
     DEFAULT_RISK_CONFIG,
     type MinTradeBehavior,
-    type RiskConfig,
     type SellExitStrategy,
     type SizingMode,
-    type UpdateRiskConfigInput,
 } from "@lotso-trading/shared";
 import { BadRequestException, Injectable, type OnModuleInit } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
+import type {
+    RiskConfigWithHorizon,
+    UpdateRiskConfigWithHorizon,
+} from "../../common/utils/risk-extension.util.ts";
 import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { MetricsService } from "../metrics/metrics.service.ts";
@@ -19,6 +21,7 @@ const EDITABLE_CONFIG_FIELDS = [
     "fixedTradeAmountUsdc",
     "whaleProportionPercent",
     "maxSlippagePercent",
+    "maxNegativeSlippagePercent",
     "rejectWhenOrderbookUnavailable",
     "maxCapPerTradeUsdc",
     "maxExposurePerMarketUsdc",
@@ -30,6 +33,7 @@ const EDITABLE_CONFIG_FIELDS = [
     "buyCooldownSeconds",
     "maxOpenPositions",
     "maxDailyLossUsdc",
+    "maxResolutionDays",
     "allowMarketAccumulation",
     "minPrice",
     "maxPrice",
@@ -57,23 +61,42 @@ export class BotConfigService implements OnModuleInit {
         private readonly metricsService: MetricsService
     ) {
         this.eventsGateway.onBotPresenceChange?.(async (isOnline: boolean) => {
+            const presenceChanged = this.isBotOnlineState !== isOnline;
             this.isBotOnlineState = isOnline;
             if (!isOnline) {
                 this.botRuntimeDryRun = null;
             }
+            if (!presenceChanged) {
+                return;
+            }
             const cfg = await this.getConfig();
-            this.eventsGateway.broadcast("config:updated", cfg);
+            this.emitDashboardConfigUpdate(cfg);
         });
 
         this.eventsGateway.onBotDryRunChange?.(async (dryRun: boolean | null) => {
             const changed = this.botRuntimeDryRun !== dryRun;
             this.botRuntimeDryRun = dryRun;
+            if (!changed) {
+                return;
+            }
             const cfg = await this.getConfig();
-            this.eventsGateway.broadcast("config:updated", cfg);
-            if (changed && typeof this.metricsService?.broadcastMetrics === "function") {
+            this.emitDashboardConfigUpdate(cfg);
+            if (typeof this.metricsService?.broadcastMetrics === "function") {
                 await this.metricsService.broadcastMetrics();
             }
         });
+    }
+
+    private emitDashboardConfigUpdate(cfg: RiskConfigWithHorizon): void {
+        const gateway = this.eventsGateway as unknown as {
+            sendToDashboards?: (event: string, payload: unknown) => void;
+            broadcast: (event: string, payload: unknown) => void;
+        };
+        if (typeof gateway.sendToDashboards === "function") {
+            gateway.sendToDashboards("config:updated", cfg);
+            return;
+        }
+        gateway.broadcast("config:updated", cfg);
     }
 
     async onModuleInit(): Promise<void> {
@@ -106,7 +129,9 @@ export class BotConfigService implements OnModuleInit {
         dryRun?: boolean,
         liveBalanceUsdc?: number
     ): Promise<void> {
-        const previousDryRun = this.getEffectiveDryRun();
+        const wasBotOnline = this.isBotOnlineState;
+        const previousEffectiveDryRun = this.getEffectiveDryRun();
+        const previousBotRuntimeDryRun = this.botRuntimeDryRun;
         this.setBotOnline(true);
         if (typeof version === "string" && version.trim()) {
             this.eventsGateway.setBotVersion(version);
@@ -150,11 +175,17 @@ export class BotConfigService implements OnModuleInit {
             }
         }
 
-        const cfg = await this.getConfig();
-        this.eventsGateway.broadcast("config:updated", cfg);
+        const presenceChanged = !wasBotOnline;
+        const botDryRunChanged = typeof dryRun === "boolean" && previousBotRuntimeDryRun !== dryRun;
+        const effectiveDryRunChanged = previousEffectiveDryRun !== this.getEffectiveDryRun();
+
+        if (presenceChanged || botDryRunChanged || effectiveDryRunChanged || liveBalanceUpdated) {
+            const cfg = await this.getConfig();
+            this.emitDashboardConfigUpdate(cfg);
+        }
 
         if (
-            (previousDryRun !== this.getEffectiveDryRun() || liveBalanceUpdated) &&
+            (effectiveDryRunChanged || liveBalanceUpdated) &&
             typeof this.metricsService?.broadcastMetrics === "function"
         ) {
             await this.metricsService.broadcastMetrics();
@@ -166,10 +197,12 @@ export class BotConfigService implements OnModuleInit {
         this.botRuntimeDryRun = null;
         this.eventsGateway.setBotDryRun?.(null);
         const cfg = await this.getConfig();
-        this.eventsGateway.broadcast("config:updated", cfg);
+        this.emitDashboardConfigUpdate(cfg);
     }
 
-    private mapToRiskConfig(doc: Record<string, unknown> | null | undefined): RiskConfig {
+    private mapToRiskConfig(
+        doc: Record<string, unknown> | null | undefined
+    ): RiskConfigWithHorizon {
         return {
             sizingMode: (doc?.sizingMode as SizingMode) ?? DEFAULT_RISK_CONFIG.sizingMode,
             balancePercentPerTrade: Number(
@@ -184,6 +217,7 @@ export class BotConfigService implements OnModuleInit {
             maxSlippagePercent: Number(
                 doc?.maxSlippagePercent ?? DEFAULT_RISK_CONFIG.maxSlippagePercent
             ),
+            maxNegativeSlippagePercent: Number(doc?.maxNegativeSlippagePercent ?? 5.0),
             rejectWhenOrderbookUnavailable: Boolean(
                 doc?.rejectWhenOrderbookUnavailable ??
                     DEFAULT_RISK_CONFIG.rejectWhenOrderbookUnavailable
@@ -211,6 +245,7 @@ export class BotConfigService implements OnModuleInit {
             ),
             maxOpenPositions: Number(doc?.maxOpenPositions ?? DEFAULT_RISK_CONFIG.maxOpenPositions),
             maxDailyLossUsdc: Number(doc?.maxDailyLossUsdc ?? DEFAULT_RISK_CONFIG.maxDailyLossUsdc),
+            maxResolutionDays: Number(doc?.maxResolutionDays ?? 0),
             allowMarketAccumulation: Boolean(
                 doc?.allowMarketAccumulation ?? DEFAULT_RISK_CONFIG.allowMarketAccumulation
             ),
@@ -239,7 +274,7 @@ export class BotConfigService implements OnModuleInit {
         };
     }
 
-    async getConfig(): Promise<RiskConfig> {
+    async getConfig(): Promise<RiskConfigWithHorizon> {
         let doc = await this.configModel.findOne({ key: "singleton" }).lean().exec();
         if (!doc) {
             const created = new this.configModel({
@@ -259,7 +294,7 @@ export class BotConfigService implements OnModuleInit {
         return this.mapToRiskConfig(doc as unknown as Record<string, unknown>);
     }
 
-    async updateConfig(dto: UpdateRiskConfigInput): Promise<RiskConfig> {
+    async updateConfig(dto: UpdateRiskConfigWithHorizon): Promise<RiskConfigWithHorizon> {
         const current = await this.getConfig();
 
         const nextMinPrice = dto.minPrice ?? current.minPrice;

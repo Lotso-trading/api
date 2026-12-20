@@ -7,6 +7,7 @@ import { PolymarketMetadataService } from "../../common/services/polymarket-meta
 import { WEB_NOTIFICATIONS_SERVICE_TOKEN } from "../../common/tokens/service.tokens.ts";
 import {
     buildDryRunFilter,
+    isDryRunRecord,
     matchesActiveExecutionMode,
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
@@ -172,10 +173,11 @@ export class TradesService implements OnModuleInit {
     }
 
     async recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade> {
+        const tradeIsDryRun = isDryRunRecord(trade.isDryRun);
         // Vérification anti-doublon isolée par mode d'exécution
         const existing = await this.tradeModel
             .findOne({
-                isDryRun: Boolean(trade.isDryRun),
+                ...buildDryRunFilter(tradeIsDryRun),
                 $or: [
                     { tradeId: trade.id },
                     { detectedTradeId: trade.detectedTradeId },
@@ -251,7 +253,7 @@ export class TradesService implements OnModuleInit {
             whaleSizeUsdc: trade.whaleSizeUsdc,
             intendedOrderUsdc: trade.intendedOrderUsdc,
             intendedShares: trade.intendedShares,
-            isDryRun: trade.isDryRun,
+            isDryRun: tradeIsDryRun,
             executedAt: trade.executedAt,
         });
 
@@ -379,7 +381,7 @@ export class TradesService implements OnModuleInit {
                 doc.intendedOrderUsdc !== undefined ? Number(doc.intendedOrderUsdc) : undefined,
             intendedShares:
                 doc.intendedShares !== undefined ? Number(doc.intendedShares) : undefined,
-            isDryRun: Boolean(doc.isDryRun),
+            isDryRun: doc.isDryRun !== false,
             executedAt: Number(doc.executedAt),
         };
     }

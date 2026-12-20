@@ -2,7 +2,11 @@ import { deriveEncryptionKey } from "../common/utils/crypto-secrets.util.ts";
 import { importJwtKeyPair, normalizePemString } from "../common/utils/jwt.util.ts";
 
 export const AUTH_COOKIE_NAME = "lotso_access_token";
+export const REFRESH_COOKIE_NAME = "lotso_refresh_token";
 export const DEFAULT_JWT_TTL_SECONDS = 86_400; // 24h
+export const DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 2_592_000; // 30j (renouvellement glissant)
+export const DEFAULT_METRICS_REFRESH_INTERVAL_MS = 60_000; // 60s
+export const DEFAULT_METRICS_CACHE_TTL_SECONDS = 300; // 5 min
 
 export type CookieSecureMode = true | false | "auto";
 
@@ -13,7 +17,15 @@ export interface ApiAuthConfig {
     readonly botInternalApiKey: string;
     readonly configEncryptionKey?: string;
     readonly jwtTtlSeconds: number;
+    readonly refreshTokenTtlSeconds: number;
     readonly cookieSecure: CookieSecureMode;
+}
+
+export interface CacheAndMetricsConfig {
+    readonly redisUrl?: string;
+    readonly metricsRefreshIntervalMs: number;
+    readonly metricsCacheTtlSeconds: number;
+    readonly metricsRefreshEnabled: boolean;
 }
 
 export function getRequiredEnv(name: string): string {
@@ -49,6 +61,18 @@ export function getAuthConfig(): ApiAuthConfig {
         jwtTtlSeconds = parsed;
     }
 
+    const rawRefreshTtl = Deno.env.get("REFRESH_TOKEN_TTL_SECONDS")?.trim();
+    let refreshTokenTtlSeconds = DEFAULT_REFRESH_TOKEN_TTL_SECONDS;
+    if (rawRefreshTtl) {
+        const parsed = Number(rawRefreshTtl);
+        if (!Number.isInteger(parsed) || parsed < 300 || parsed > 31_536_000) {
+            throw new Error(
+                `[Config] REFRESH_TOKEN_TTL_SECONDS invalide (${rawRefreshTtl}). Attendu : entier entre 300 et 31536000.`
+            );
+        }
+        refreshTokenTtlSeconds = parsed;
+    }
+
     const rawCookieSecure = Deno.env.get("COOKIE_SECURE")?.trim().toLowerCase();
     const cookieSecure: CookieSecureMode =
         rawCookieSecure === "true" ? true : rawCookieSecure === "false" ? false : "auto";
@@ -60,7 +84,46 @@ export function getAuthConfig(): ApiAuthConfig {
         botInternalApiKey,
         configEncryptionKey,
         jwtTtlSeconds,
+        refreshTokenTtlSeconds,
         cookieSecure,
+    };
+}
+
+export function getCacheAndMetricsConfig(): CacheAndMetricsConfig {
+    const redisUrl = Deno.env.get("REDIS_URL")?.trim() || undefined;
+
+    const rawInterval = Deno.env.get("METRICS_REFRESH_INTERVAL_MS")?.trim();
+    let metricsRefreshIntervalMs = DEFAULT_METRICS_REFRESH_INTERVAL_MS;
+    if (rawInterval) {
+        const parsed = Number(rawInterval);
+        if (!Number.isInteger(parsed) || parsed < 5_000 || parsed > 3_600_000) {
+            throw new Error(
+                `[Config] METRICS_REFRESH_INTERVAL_MS invalide (${rawInterval}). Attendu : entier entre 5000 et 3600000.`
+            );
+        }
+        metricsRefreshIntervalMs = parsed;
+    }
+
+    const rawCacheTtl = Deno.env.get("METRICS_CACHE_TTL_SECONDS")?.trim();
+    let metricsCacheTtlSeconds = DEFAULT_METRICS_CACHE_TTL_SECONDS;
+    if (rawCacheTtl) {
+        const parsed = Number(rawCacheTtl);
+        if (!Number.isInteger(parsed) || parsed < 30 || parsed > 86_400) {
+            throw new Error(
+                `[Config] METRICS_CACHE_TTL_SECONDS invalide (${rawCacheTtl}). Attendu : entier entre 30 et 86400.`
+            );
+        }
+        metricsCacheTtlSeconds = parsed;
+    }
+
+    const rawEnabled = Deno.env.get("METRICS_REFRESH_ENABLED")?.trim().toLowerCase();
+    const metricsRefreshEnabled = rawEnabled !== "false" && rawEnabled !== "0";
+
+    return {
+        redisUrl,
+        metricsRefreshIntervalMs,
+        metricsCacheTtlSeconds,
+        metricsRefreshEnabled,
     };
 }
 

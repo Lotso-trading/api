@@ -29,6 +29,18 @@ export class UserSessionModel {
     @Prop({ type: Date, required: false, default: null })
     revokedAt?: Date | null;
 
+    @Prop({ type: String, required: false })
+    refreshTokenHash?: string;
+
+    @Prop({ type: String, required: false })
+    previousRefreshTokenHash?: string;
+
+    @Prop({ type: Date, required: false })
+    previousRefreshTokenGraceUntil?: Date;
+
+    @Prop({ type: Date, required: false })
+    refreshExpiresAt?: Date;
+
     createdAt?: Date;
     updatedAt?: Date;
 }
@@ -39,3 +51,5 @@ UserSessionSchema.index({ sessionId: 1 }, { unique: true });
 UserSessionSchema.index({ jti: 1 }, { unique: true });
 UserSessionSchema.index({ userId: 1, revokedAt: 1 });
 UserSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+UserSessionSchema.index({ refreshTokenHash: 1 }, { sparse: true });
+UserSessionSchema.index({ previousRefreshTokenHash: 1 }, { sparse: true });

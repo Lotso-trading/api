@@ -34,4 +34,4 @@ EXPOSE 3001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=4 \
     CMD ["curl", "-fsS", "--max-time", "3", "http://127.0.0.1:3000/api/system/versions", "-o", "/dev/null"]
 
-CMD ["deno", "run", "--cached-only", "--v8-flags=--optimize-for-size,--max-old-space-size=128,--max-semi-space-size=4", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "--unsafe-proto", "src/main.ts"]
+CMD ["deno", "run", "--cached-only", "--v8-flags=--max-old-space-size=640,--max-semi-space-size=16", "--allow-env", "--allow-read=/app,/deno-dir,/tmp", "--allow-net", "--allow-sys=hostname,cpus,networkInterfaces,uid,gid,osRelease,homedir", "--unsafe-proto", "src/main.ts"]

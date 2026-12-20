@@ -1,12 +1,10 @@
 import {
-    type AddTargetInput,
     DEFAULT_TARGET_NOTIFICATION_CONFIG,
     type MinTradeBehavior,
     type SellExitStrategy,
     type SizingMode,
     type TargetNotificationConfig,
     type TargetTrader,
-    type UpdateTargetInput,
 } from "@lotso-trading/shared";
 import {
     BadRequestException,
@@ -30,6 +28,11 @@ import {
 } from "../../common/utils/execution-mode.util.ts";
 import { normalizePemString } from "../../common/utils/jwt.util.ts";
 import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
+import type {
+    AddTargetWithHorizon,
+    TargetTraderWithHorizon,
+    UpdateTargetWithHorizon,
+} from "../../common/utils/risk-extension.util.ts";
 import { getAuthConfig } from "../../config/env.config.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
@@ -59,6 +62,7 @@ const NULLABLE_TARGET_FIELDS = [
     "fixedAmountUsdc",
     "whaleProportionPercent",
     "maxSlippagePercent",
+    "maxNegativeSlippagePercent",
     "rejectWhenOrderbookUnavailable",
     "maxExposureUsdc",
     "minTradeSizeUsdc",
@@ -72,6 +76,7 @@ const NULLABLE_TARGET_FIELDS = [
     "autoRedeemEnabled",
     "minPrice",
     "maxPrice",
+    "maxResolutionDays",
 ] as const;
 
 const NOTIFICATION_BOOLEAN_FIELDS = [
@@ -311,7 +316,7 @@ export class TargetsService {
         return this.mapToTrader(doc, statsMap.get(String(doc.address).toLowerCase()));
     }
 
-    async create(dto: AddTargetInput): Promise<TargetTrader> {
+    async create(dto: AddTargetWithHorizon): Promise<TargetTraderWithHorizon> {
         const existing = await this.findByAddress(dto.address);
         if (existing) {
             throw new BadRequestException(`Une cible avec l'adresse ${dto.address} existe déjà`);
@@ -355,6 +360,7 @@ export class TargetsService {
             fixedAmountUsdc: dto.fixedAmountUsdc,
             whaleProportionPercent: dto.whaleProportionPercent,
             maxSlippagePercent: dto.maxSlippagePercent,
+            maxNegativeSlippagePercent: dto.maxNegativeSlippagePercent,
             rejectWhenOrderbookUnavailable: dto.rejectWhenOrderbookUnavailable,
             maxExposureUsdc: dto.maxExposureUsdc,
             minTradeSizeUsdc: dto.minTradeSizeUsdc,
@@ -368,6 +374,7 @@ export class TargetsService {
             autoRedeemEnabled: dto.autoRedeemEnabled,
             minPrice: dto.minPrice,
             maxPrice: dto.maxPrice,
+            maxResolutionDays: dto.maxResolutionDays,
             simulationMode: Boolean(dto.simulationMode),
             notifications: notificationsDoc,
             stats: {
@@ -384,7 +391,7 @@ export class TargetsService {
         return result;
     }
 
-    async update(id: string, dto: UpdateTargetInput): Promise<TargetTrader> {
+    async update(id: string, dto: UpdateTargetWithHorizon): Promise<TargetTraderWithHorizon> {
         const setFields: Record<string, unknown> = {
             ...(dto.alias !== undefined && { alias: dto.alias }),
             ...(dto.username !== undefined && { username: dto.username }),
@@ -487,7 +494,7 @@ export class TargetsService {
         rawDoc: unknown,
         aggregatedStats?: AggregatedTargetStats,
         decryptedWebhookUrl?: string
-    ): TargetTrader {
+    ): TargetTraderWithHorizon {
         const doc = rawDoc as Record<string, unknown>;
         const baseStats = (doc.stats as TargetTrader["stats"]) || {
             totalCopiedTrades: 0,
@@ -565,6 +572,7 @@ export class TargetsService {
             fixedAmountUsdc: readOptionalNumber(doc.fixedAmountUsdc),
             whaleProportionPercent: readOptionalNumber(doc.whaleProportionPercent),
             maxSlippagePercent: readOptionalNumber(doc.maxSlippagePercent),
+            maxNegativeSlippagePercent: readOptionalNumber(doc.maxNegativeSlippagePercent),
             rejectWhenOrderbookUnavailable: readOptionalBoolean(doc.rejectWhenOrderbookUnavailable),
             maxExposureUsdc: readOptionalNumber(doc.maxExposureUsdc),
             minTradeSizeUsdc: readOptionalNumber(doc.minTradeSizeUsdc),
@@ -582,6 +590,7 @@ export class TargetsService {
             autoRedeemEnabled: readOptionalBoolean(doc.autoRedeemEnabled),
             minPrice: readOptionalNumber(doc.minPrice),
             maxPrice: readOptionalNumber(doc.maxPrice),
+            maxResolutionDays: readOptionalNumber(doc.maxResolutionDays),
             simulationMode: typeof doc.simulationMode === "boolean" ? doc.simulationMode : false,
             notifications,
             stats,

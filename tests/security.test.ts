@@ -103,6 +103,7 @@ const TEST_AUTH_CONFIG = {
     jwtPublicKey: ED25519_KEYS.publicKeyPem,
     botInternalApiKey: "super-secret-bot-internal-key",
     jwtTtlSeconds: 3600,
+    refreshTokenTtlSeconds: 2_592_000,
     cookieSecure: "auto" as const,
 } satisfies ApiAuthConfig;
 

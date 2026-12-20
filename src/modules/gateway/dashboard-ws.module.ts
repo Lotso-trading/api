@@ -5,6 +5,7 @@ import { PositionsModule } from "../positions/positions.module.ts";
 import { SystemModule } from "../system/system.module.ts";
 import { TargetsModule } from "../targets/targets.module.ts";
 import { TradesModule } from "../trades/trades.module.ts";
+import { WhaleTradesModule } from "../whale-trades/whale-trades.module.ts";
 import { DashboardWsService } from "./dashboard-ws.service.ts";
 
 @Module({
@@ -15,6 +16,7 @@ import { DashboardWsService } from "./dashboard-ws.service.ts";
         PositionsModule,
         TradesModule,
         ConfigModule,
+        WhaleTradesModule,
     ],
     providers: [DashboardWsService],
 })

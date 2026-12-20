@@ -6,7 +6,7 @@ import {
     PeriodSummaryQuerySchema,
     type PeriodSummaryResponse,
 } from "@lotso-trading/shared";
-import { Controller, Get, Query, Req } from "@nestjs/common";
+import { Controller, Get, Query, Req, Res } from "@nestjs/common";
 import { z } from "zod";
 import { Public } from "../../common/decorators/auth.decorator.ts";
 import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
@@ -21,6 +21,22 @@ export const PerformanceHistoryQuerySchema = z.object({
 });
 export type PerformanceHistoryQuery = z.infer<typeof PerformanceHistoryQuerySchema>;
 
+interface HeaderTarget {
+    header?(name: string, value: string): void;
+}
+
+function setCacheHeaders(
+    reply: HeaderTarget | undefined,
+    status: string,
+    updatedAt?: string
+): void {
+    if (typeof reply?.header !== "function") return;
+    reply.header("X-Metrics-Cache-Status", status);
+    if (updatedAt) {
+        reply.header("X-Metrics-Updated-At", updatedAt);
+    }
+}
+
 @Controller("metrics")
 export class MetricsController {
     constructor(private readonly metricsService: MetricsService) {}
@@ -30,10 +46,17 @@ export class MetricsController {
     async getMetrics(
         @Query("isDryRun", new ZodValidationPipe(OptionalIsDryRunQuerySchema))
         isDryRun?: boolean,
-        @Req() req?: RequestWithAuth
+        @Req() req?: RequestWithAuth,
+        @Res({ passthrough: true }) reply?: HeaderTarget
     ): Promise<GlobalMetrics> {
         const canOverride = req?.auth?.role === "bot" || req?.auth?.userRole === "ADMIN";
-        return await this.metricsService.getMetrics(canOverride ? isDryRun : undefined);
+        const effectiveOverride = canOverride ? isDryRun : undefined;
+        if (typeof this.metricsService.getMetricsWithMeta === "function") {
+            const result = await this.metricsService.getMetricsWithMeta(effectiveOverride);
+            setCacheHeaders(reply, result.cacheStatus, result.updatedAt);
+            return result.data;
+        }
+        return await this.metricsService.getMetrics(effectiveOverride);
     }
 
     @Public()
@@ -51,8 +74,14 @@ export class MetricsController {
     @Get("performance-dashboard")
     async getPerformanceDashboard(
         @Query(new ZodValidationPipe(PerformanceDashboardQuerySchema))
-        query: PerformanceDashboardQueryParsed
+        query: PerformanceDashboardQueryParsed,
+        @Res({ passthrough: true }) reply?: HeaderTarget
     ): Promise<PerformanceDashboardResponse> {
+        if (typeof this.metricsService.getPerformanceDashboardWithMeta === "function") {
+            const result = await this.metricsService.getPerformanceDashboardWithMeta(query);
+            setCacheHeaders(reply, result.cacheStatus, result.updatedAt);
+            return result.data;
+        }
         return await this.metricsService.getPerformanceDashboard(query);
     }
 

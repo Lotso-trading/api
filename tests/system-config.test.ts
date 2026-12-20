@@ -762,6 +762,7 @@ Deno.test("SystemConfigController & SystemConfigModule - RBAC (@AllowedRoles), r
         jwtPublicKey: ED25519_KEYS.publicKeyPem,
         botInternalApiKey: "bot-internal-key-test",
         jwtTtlSeconds: 3600,
+        refreshTokenTtlSeconds: 2_592_000,
         cookieSecure: "auto",
     });
     await authService.onModuleInit();

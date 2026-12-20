@@ -12,6 +12,19 @@ import {
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
 import {
+    type BatchWhaleSnapshotsInput,
+    buildOfficialWhalePnlResponse,
+    type OfficialWhalePnlQuery,
+    type OfficialWhalePnlResponse,
+    type RawWhaleSnapshotDoc,
+    type WhaleSnapshotTargetRef,
+} from "../../common/utils/whale-snapshots.util.ts";
+import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
+import {
+    type WhaleSnapshotDocument,
+    WhaleSnapshotModel,
+} from "../../database/schemas/whale-snapshot.schema.ts";
+import {
     type WhaleTradeDocument,
     WhaleTradeModel,
 } from "../../database/schemas/whale-trade.schema.ts";
@@ -54,7 +67,13 @@ export class WhaleTradesService {
         private readonly whaleTradeModel: Model<WhaleTradeDocument>,
         private readonly eventsGateway: EventsGateway,
         @Optional()
-        private readonly metadataService?: PolymarketMetadataService
+        private readonly metadataService?: PolymarketMetadataService,
+        @Optional()
+        @InjectModel(WhaleSnapshotModel.name)
+        private readonly whaleSnapshotModel?: Model<WhaleSnapshotDocument>,
+        @Optional()
+        @InjectModel(TargetModel.name)
+        private readonly targetModel?: Model<TargetDocument>
     ) {}
 
     private pruneCheckedMarkets(now: number): void {
@@ -399,6 +418,98 @@ export class WhaleTradesService {
         return { updatedCount };
     }
 
+    async recordSnapshots(
+        input: BatchWhaleSnapshotsInput
+    ): Promise<{ upsertedCount: number; modifiedCount: number }> {
+        if (!this.whaleSnapshotModel) {
+            return { upsertedCount: 0, modifiedCount: 0 };
+        }
+
+        const ops = input.items.map((item) => {
+            const targetAddress = item.targetAddress.toLowerCase();
+            const walletAddress = item.walletAddress.toLowerCase();
+            const timestamp =
+                item.timestamp < 100_000_000_000 ? item.timestamp * 1000 : item.timestamp;
+            const setFields: Record<string, unknown> = {
+                walletAddress,
+                realizedPnlUsdc: item.realizedPnlUsdc,
+                totalPnlUsdc: item.totalPnlUsdc,
+                volumeUsdc: item.volumeUsdc,
+                tradeCount: item.tradeCount,
+                source: item.source,
+            };
+            if (item.unrealizedPnlUsdc !== undefined) {
+                setFields.unrealizedPnlUsdc = item.unrealizedPnlUsdc;
+            }
+            if (item.positionsValueUsdc !== undefined) {
+                setFields.positionsValueUsdc = item.positionsValueUsdc;
+            }
+            if (item.biggestWinUsdc !== undefined) {
+                setFields.biggestWinUsdc = item.biggestWinUsdc;
+            }
+            return {
+                updateOne: {
+                    filter: { targetAddress, timestamp },
+                    update: {
+                        $set: setFields,
+                        $setOnInsert: { targetAddress, timestamp },
+                    },
+                    upsert: true,
+                },
+            };
+        });
+
+        const res = await this.whaleSnapshotModel.bulkWrite(ops);
+        const upsertedCount = res.upsertedCount ?? 0;
+        const modifiedCount = res.modifiedCount ?? 0;
+
+        if (upsertedCount > 0 || modifiedCount > 0) {
+            this.eventsGateway.broadcast("whale-snapshots:updated", {
+                updatedAt: Date.now(),
+                count: upsertedCount + modifiedCount,
+            });
+        }
+
+        return { upsertedCount, modifiedCount };
+    }
+
+    async getOfficialWhalePnl(query: OfficialWhalePnlQuery): Promise<OfficialWhalePnlResponse> {
+        if (!this.whaleSnapshotModel) {
+            return buildOfficialWhalePnlResponse({ snapshots: [], targets: [], query });
+        }
+
+        const [snapshotDocs, targetDocs] = await Promise.all([
+            this.whaleSnapshotModel
+                .find({})
+                .select({
+                    _id: 0,
+                    targetAddress: 1,
+                    walletAddress: 1,
+                    timestamp: 1,
+                    realizedPnlUsdc: 1,
+                    unrealizedPnlUsdc: 1,
+                    totalPnlUsdc: 1,
+                    volumeUsdc: 1,
+                    tradeCount: 1,
+                    positionsValueUsdc: 1,
+                    biggestWinUsdc: 1,
+                    source: 1,
+                })
+                .sort({ timestamp: 1 })
+                .lean()
+                .exec(),
+            this.targetModel
+                ? this.targetModel.find({}).select({ _id: 0, address: 1, alias: 1 }).lean().exec()
+                : Promise.resolve([]),
+        ]);
+
+        return buildOfficialWhalePnlResponse({
+            snapshots: snapshotDocs as unknown as RawWhaleSnapshotDoc[],
+            targets: targetDocs as unknown as WhaleSnapshotTargetRef[],
+            query,
+        });
+    }
+
     private mapToWhaleTradeRecord(rawDoc: unknown): WhaleTradeRecord {
         const doc = rawDoc as Record<string, unknown>;
         return {
@@ -423,7 +534,7 @@ export class WhaleTradesService {
             transactionHash: doc.transactionHash ? String(doc.transactionHash) : undefined,
             detectedAt: Number(doc.detectedAt),
             source: (doc.source as WhaleTradeRecord["source"]) || "POLYMARKET_API",
-            isDryRun: doc.isDryRun === undefined ? true : Boolean(doc.isDryRun),
+            isDryRun: doc.isDryRun !== false,
             botAction: doc.botAction as WhaleTradeRecord["botAction"],
             botTradeId: doc.botTradeId ? String(doc.botTradeId) : undefined,
             botCostUsdc: Number(doc.botCostUsdc ?? 0),

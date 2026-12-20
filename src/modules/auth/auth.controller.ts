@@ -6,14 +6,28 @@ import {
     type VerifyTwoFactorInput,
     VerifyTwoFactorInputSchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Headers, HttpCode, Inject, Post, Req, Res } from "@nestjs/common";
+import {
+    Body,
+    Controller,
+    Get,
+    Headers,
+    HttpCode,
+    Inject,
+    Post,
+    Req,
+    Res,
+    UnauthorizedException,
+} from "@nestjs/common";
 import { Public } from "../../common/decorators/auth.decorator.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
+import { extractCookieValue } from "../../common/utils/jwt.util.ts";
+import { REFRESH_COOKIE_NAME } from "../../config/env.config.ts";
 import {
     type AuthLoginResult,
     type AuthLoginSuccessResult,
     AuthService,
     type PublicKeyMetadata,
+    type RefreshSessionResponseBody,
     type RequestSessionMetadata,
     type SessionStatus,
 } from "./auth.service.ts";
@@ -26,16 +40,19 @@ interface HttpRequestInfo {
 }
 
 interface HttpResponseCookieWriter {
-    header?(name: string, value: string): unknown;
-    setHeader?(name: string, value: string): unknown;
+    header?(name: string, value: string | string[]): unknown;
+    setHeader?(name: string, value: string | string[]): unknown;
 }
 
-function writeCookieHeader(res: HttpResponseCookieWriter, value: string): void {
+function writeCookieHeaders(res: HttpResponseCookieWriter, cookies: string | string[]): void {
+    const values = Array.isArray(cookies) ? cookies : [cookies];
+    if (values.length === 0) return;
+    const payload = values.length === 1 ? (values[0] as string) : values;
     if (typeof res.header === "function") {
-        res.header("Set-Cookie", value);
+        res.header("Set-Cookie", payload);
         return;
     }
-    res.setHeader?.("Set-Cookie", value);
+    res.setHeader?.("Set-Cookie", payload);
 }
 
 function isHttpsRequest(req?: HttpRequestInfo): boolean {
@@ -61,17 +78,38 @@ function extractRequestMeta(req?: HttpRequestInfo): RequestSessionMetadata {
 export class AuthController {
     constructor(@Inject(AuthService) private readonly authService: AuthService) {}
 
-    private setSessionCookie(
+    private setSessionCookies(
         res: HttpResponseCookieWriter,
         req: HttpRequestInfo,
-        token: string
+        accessToken: string,
+        refreshToken: string | null
     ): void {
-        const cookieHeader = this.authService.buildAuthCookieHeader(
-            token,
-            this.authService.getCookieTtlSeconds(),
-            isHttpsRequest(req)
-        );
-        writeCookieHeader(res, cookieHeader);
+        const https = isHttpsRequest(req);
+        const cookies = [
+            this.authService.buildAuthCookieHeader(
+                accessToken,
+                this.authService.getCookieTtlSeconds(),
+                https
+            ),
+        ];
+        if (refreshToken) {
+            cookies.push(
+                this.authService.buildRefreshCookieHeader(
+                    refreshToken,
+                    this.authService.getRefreshCookieTtlSeconds(),
+                    https
+                )
+            );
+        }
+        writeCookieHeaders(res, cookies);
+    }
+
+    private clearSessionCookies(res: HttpResponseCookieWriter, req: HttpRequestInfo): void {
+        const https = isHttpsRequest(req);
+        writeCookieHeaders(res, [
+            this.authService.buildAuthCookieHeader("", 0, https),
+            this.authService.buildRefreshCookieHeader("", 0, https),
+        ]);
     }
 
     @Public()
@@ -93,9 +131,12 @@ export class AuthController {
         @Req() req: HttpRequestInfo,
         @Res({ passthrough: true }) res: HttpResponseCookieWriter
     ): Promise<AuthLoginSuccessResult> {
-        const result = await this.authService.setupInitialAdmin(dto, extractRequestMeta(req));
-        this.setSessionCookie(res, req, result.accessToken);
-        return result;
+        const created = await this.authService.setupInitialAdminWithRefresh(
+            dto,
+            extractRequestMeta(req)
+        );
+        this.setSessionCookies(res, req, created.response.accessToken, created.refreshToken);
+        return created.response;
     }
 
     @Public()
@@ -115,9 +156,10 @@ export class AuthController {
         @Req() req: HttpRequestInfo,
         @Res({ passthrough: true }) res: HttpResponseCookieWriter
     ): Promise<AuthLoginResult> {
-        const result = await this.authService.login(dto, extractRequestMeta(req));
-        if (result.authenticated) {
-            this.setSessionCookie(res, req, result.accessToken);
+        const result = await this.authService.loginWithRefresh(dto, extractRequestMeta(req));
+        if ("response" in result) {
+            this.setSessionCookies(res, req, result.response.accessToken, result.refreshToken);
+            return result.response;
         }
         return result;
     }
@@ -130,9 +172,41 @@ export class AuthController {
         @Req() req: HttpRequestInfo,
         @Res({ passthrough: true }) res: HttpResponseCookieWriter
     ): Promise<AuthLoginSuccessResult> {
-        const result = await this.authService.verifyTwoFactorLogin(dto, extractRequestMeta(req));
-        this.setSessionCookie(res, req, result.accessToken);
-        return result;
+        const verified = await this.authService.verifyTwoFactorLoginWithRefresh(
+            dto,
+            extractRequestMeta(req)
+        );
+        this.setSessionCookies(res, req, verified.response.accessToken, verified.refreshToken);
+        return verified.response;
+    }
+
+    @Public()
+    @Post("refresh")
+    @HttpCode(200)
+    async refresh(
+        @Headers("cookie") cookie: string | undefined,
+        @Req() req: HttpRequestInfo,
+        @Res({ passthrough: true }) res: HttpResponseCookieWriter
+    ): Promise<RefreshSessionResponseBody> {
+        const rawRefreshToken = extractCookieValue(cookie, REFRESH_COOKIE_NAME);
+        try {
+            const refreshed = await this.authService.refreshSession(
+                rawRefreshToken,
+                extractRequestMeta(req)
+            );
+            this.setSessionCookies(
+                res,
+                req,
+                refreshed.accessToken,
+                refreshed.rotated ? refreshed.refreshToken : null
+            );
+            return refreshed.response;
+        } catch (err: unknown) {
+            if (err instanceof UnauthorizedException) {
+                this.clearSessionCookies(res, req);
+            }
+            throw err;
+        }
     }
 
     @Public()
@@ -149,8 +223,7 @@ export class AuthController {
             cookie,
             extractRequestMeta(req)
         );
-        const clearHeader = this.authService.buildAuthCookieHeader("", 0, isHttpsRequest(req));
-        writeCookieHeader(res, clearHeader);
+        this.clearSessionCookies(res, req);
         return result;
     }
 }

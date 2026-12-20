@@ -4,6 +4,7 @@ import { HttpExceptionFilter } from "./common/filters/http-exception.filter.ts";
 import { AuthGuard } from "./common/guards/auth.guard.ts";
 import { DatabaseModule } from "./database/database.module.ts";
 import { AuthModule } from "./modules/auth/auth.module.ts";
+import { CacheModule } from "./modules/cache/cache.module.ts";
 import { ConfigModule } from "./modules/config/config.module.ts";
 import { DashboardWsModule } from "./modules/gateway/dashboard-ws.module.ts";
 import { EventsModule } from "./modules/gateway/events.module.ts";
@@ -22,6 +23,7 @@ import { WhaleTradesModule } from "./modules/whale-trades/whale-trades.module.ts
 @Module({
     imports: [
         DatabaseModule,
+        CacheModule,
         LogsModule,
         EventsModule,
         SystemConfigModule,

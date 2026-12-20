@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import { ShutdownSignal } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import { FastifyAdapter, type NestFastifyApplication } from "@nestjs/platform-fastify";
 import { AppModule } from "./app.module.ts";
@@ -69,6 +70,7 @@ export async function bootstrap(): Promise<void> {
 
     app.setGlobalPrefix("api");
     app.useGlobalInterceptors(new TransformInterceptor());
+    app.enableShutdownHooks([ShutdownSignal.SIGTERM, ShutdownSignal.SIGINT]);
 
     const port = Number(Deno.env.get("API_PORT")) || 3000;
     const host = Deno.env.get("API_HOST") || "0.0.0.0";
