@@ -5,7 +5,7 @@ import {
     type OpenPosition,
     type SyncRequestResponse,
 } from "@lotso-trading/shared";
-import { Body, Controller, Get, Param, Post, Query, Req } from "@nestjs/common";
+import { Body, Controller, Get, Param, Patch, Post, Query, Req } from "@nestjs/common";
 import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
@@ -16,6 +16,8 @@ import {
     type ClosedSummaryQuery,
     ClosedSummaryQuerySchema,
     ConditionIdParamSchema,
+    type MarkPricesInput,
+    MarkPricesInputSchema,
     OptionalIsDryRunQuerySchema,
     type RedeemPositionBody,
     RedeemPositionBodySchema,
@@ -97,6 +99,14 @@ export class PositionsController {
     @Post("settle")
     settle(): SyncRequestResponse {
         return this.positionsService.requestPositionSync();
+    }
+
+    @AllowedRoles("bot")
+    @Patch("mark-prices")
+    async markPrices(
+        @Body(new ZodValidationPipe(MarkPricesInputSchema)) dto: MarkPricesInput
+    ): Promise<{ updatedCount: number }> {
+        return await this.positionsService.updateMarkPrices(dto.items);
     }
 
     @AllowedRoles("bot")

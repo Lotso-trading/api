@@ -1,10 +1,18 @@
 import {
+    type AddTargetRawInput,
     DEFAULT_TARGET_NOTIFICATION_CONFIG,
     type MinTradeBehavior,
+    type OrderExecutionType,
     type SellExitStrategy,
+    type SizeMultiplierTier,
     type SizingMode,
+    type TargetCircuitBreakerModeState,
+    type TargetCircuitBreakerState,
     type TargetNotificationConfig,
+    type TargetScoringSnapshot,
+    TargetScoringSnapshotSchema,
     type TargetTrader,
+    type UpdateTargetInput,
 } from "@lotso-trading/shared";
 import {
     BadRequestException,
@@ -28,11 +36,6 @@ import {
 } from "../../common/utils/execution-mode.util.ts";
 import { normalizePemString } from "../../common/utils/jwt.util.ts";
 import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
-import type {
-    AddTargetWithHorizon,
-    TargetTraderWithHorizon,
-    UpdateTargetWithHorizon,
-} from "../../common/utils/risk-extension.util.ts";
 import { getAuthConfig } from "../../config/env.config.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
@@ -77,7 +80,47 @@ const NULLABLE_TARGET_FIELDS = [
     "minPrice",
     "maxPrice",
     "maxResolutionDays",
+    "maxSignalAgeSeconds",
+    "maxSpreadPoints",
+    "minOrderbookLiquidityPercent",
+    "maxConsecutiveTargetFailures",
+    "targetFailureCooldownMinutes",
+    "adaptiveMinPercent",
+    "adaptiveMaxPercent",
+    "adaptiveThresholdUsdc",
+    "sizeTiers",
+    "orderExecutionType",
+    "makerPostOnly",
+    "makerPriceOffsetTicks",
+    "makerRestTimeoutSeconds",
+    "takeProfitPercent",
+    "stopLossPercent",
+    "trailingStopPercent",
+    "maxHoldHours",
 ] as const;
+
+function emptyCircuitBreakerModeState(): TargetCircuitBreakerModeState {
+    return {
+        consecutiveFailures: 0,
+        autoPaused: false,
+    };
+}
+
+function normalizeCircuitBreakerModeState(raw: unknown): TargetCircuitBreakerModeState {
+    if (!raw || typeof raw !== "object") {
+        return emptyCircuitBreakerModeState();
+    }
+    const obj = raw as Record<string, unknown>;
+    return {
+        consecutiveFailures: Math.max(0, Number(obj.consecutiveFailures ?? 0)),
+        ...(typeof obj.pausedUntil === "number" ? { pausedUntil: obj.pausedUntil } : {}),
+        ...(typeof obj.lastFailureReason === "string"
+            ? { lastFailureReason: obj.lastFailureReason }
+            : {}),
+        ...(typeof obj.lastFailureAt === "number" ? { lastFailureAt: obj.lastFailureAt } : {}),
+        autoPaused: Boolean(obj.autoPaused),
+    };
+}
 
 const NOTIFICATION_BOOLEAN_FIELDS = [
     "webEnabled",
@@ -316,7 +359,7 @@ export class TargetsService {
         return this.mapToTrader(doc, statsMap.get(String(doc.address).toLowerCase()));
     }
 
-    async create(dto: AddTargetWithHorizon): Promise<TargetTraderWithHorizon> {
+    async create(dto: AddTargetRawInput): Promise<TargetTrader> {
         const existing = await this.findByAddress(dto.address);
         if (existing) {
             throw new BadRequestException(`Une cible avec l'adresse ${dto.address} existe déjà`);
@@ -375,6 +418,24 @@ export class TargetsService {
             minPrice: dto.minPrice,
             maxPrice: dto.maxPrice,
             maxResolutionDays: dto.maxResolutionDays,
+            maxSignalAgeSeconds: dto.maxSignalAgeSeconds,
+            maxSpreadPoints: dto.maxSpreadPoints,
+            minOrderbookLiquidityPercent: dto.minOrderbookLiquidityPercent,
+            maxConsecutiveTargetFailures: dto.maxConsecutiveTargetFailures,
+            targetFailureCooldownMinutes: dto.targetFailureCooldownMinutes,
+            adaptiveMinPercent: dto.adaptiveMinPercent,
+            adaptiveMaxPercent: dto.adaptiveMaxPercent,
+            adaptiveThresholdUsdc: dto.adaptiveThresholdUsdc,
+            sizeTiers: dto.sizeTiers,
+            orderExecutionType: dto.orderExecutionType,
+            makerPostOnly: dto.makerPostOnly,
+            makerPriceOffsetTicks: dto.makerPriceOffsetTicks,
+            makerRestTimeoutSeconds: dto.makerRestTimeoutSeconds,
+            takeProfitPercent: dto.takeProfitPercent,
+            stopLossPercent: dto.stopLossPercent,
+            trailingStopPercent: dto.trailingStopPercent,
+            maxHoldHours: dto.maxHoldHours,
+            autoScoringExcluded: Boolean(dto.autoScoringExcluded),
             simulationMode: Boolean(dto.simulationMode),
             notifications: notificationsDoc,
             stats: {
@@ -391,13 +452,16 @@ export class TargetsService {
         return result;
     }
 
-    async update(id: string, dto: UpdateTargetWithHorizon): Promise<TargetTraderWithHorizon> {
+    async update(id: string, dto: UpdateTargetInput): Promise<TargetTrader> {
         const setFields: Record<string, unknown> = {
             ...(dto.alias !== undefined && { alias: dto.alias }),
             ...(dto.username !== undefined && { username: dto.username }),
             ...(dto.enabled !== undefined && { enabled: dto.enabled }),
             ...(dto.weightMultiplier !== undefined && {
                 weightMultiplier: dto.weightMultiplier,
+            }),
+            ...(dto.autoScoringExcluded !== undefined && {
+                autoScoringExcluded: dto.autoScoringExcluded,
             }),
             ...(dto.simulationMode !== undefined && {
                 simulationMode: dto.simulationMode,
@@ -481,6 +545,129 @@ export class TargetsService {
         return true;
     }
 
+    async recordCircuitBreakerFailure(
+        address: string,
+        input: {
+            isDryRun: boolean;
+            reason: string;
+            maxConsecutiveFailures: number;
+            cooldownMinutes: number;
+        }
+    ): Promise<TargetTrader> {
+        const normalizedAddr = address.trim().toLowerCase();
+        const existing = await this.targetModel.findOne({ address: normalizedAddr }).lean().exec();
+        if (!existing) {
+            throw new NotFoundException(`Baleine cible introuvable avec l'adresse ${address}`);
+        }
+
+        const modeKey = input.isDryRun ? "dryRun" : "live";
+        const currentRawCb = (existing as unknown as { circuitBreaker?: Record<string, unknown> })
+            .circuitBreaker;
+        const currentModeState = normalizeCircuitBreakerModeState(currentRawCb?.[modeKey]);
+        const nextFailures = currentModeState.consecutiveFailures + 1;
+        const now = Date.now();
+        const shouldTrip = nextFailures >= Math.max(1, input.maxConsecutiveFailures);
+        const nextModeState: TargetCircuitBreakerModeState = {
+            consecutiveFailures: nextFailures,
+            lastFailureReason: input.reason,
+            lastFailureAt: now,
+            autoPaused: shouldTrip,
+            ...(shouldTrip
+                ? { pausedUntil: now + Math.max(1, input.cooldownMinutes) * 60_000 }
+                : currentModeState.pausedUntil !== undefined
+                  ? { pausedUntil: currentModeState.pausedUntil }
+                  : {}),
+        };
+
+        const updated = await this.targetModel
+            .findOneAndUpdate(
+                { address: normalizedAddr },
+                { $set: { [`circuitBreaker.${modeKey}`]: nextModeState } },
+                { returnDocument: "after" }
+            )
+            .lean()
+            .exec();
+        if (!updated) {
+            throw new NotFoundException(`Baleine cible introuvable avec l'adresse ${address}`);
+        }
+
+        const statsMap = await this.getTargetsStatsAggregated();
+        const result = this.mapToTrader(updated, statsMap.get(normalizedAddr));
+        this.eventsGateway.broadcast("target:updated", result);
+
+        if (shouldTrip) {
+            await this.safeRecordLog({
+                level: "WARN",
+                source: "API",
+                category: "CIRCUIT_BREAKER_TRIPPED",
+                message: `Circuit breaker déclenché pour ${result.alias} (${modeKey.toUpperCase()}, ${nextFailures} échecs consécutifs, cooldown ${input.cooldownMinutes} min): ${input.reason}`,
+            });
+        }
+
+        return result;
+    }
+
+    async recordCircuitBreakerSuccess(
+        address: string,
+        input: { isDryRun: boolean }
+    ): Promise<TargetTrader | null> {
+        const normalizedAddr = address.trim().toLowerCase();
+        const existing = await this.targetModel.findOne({ address: normalizedAddr }).lean().exec();
+        if (!existing) return null;
+
+        const modeKey = input.isDryRun ? "dryRun" : "live";
+        const currentRawCb = (existing as unknown as { circuitBreaker?: Record<string, unknown> })
+            .circuitBreaker;
+        const currentModeState = normalizeCircuitBreakerModeState(currentRawCb?.[modeKey]);
+        if (
+            currentModeState.consecutiveFailures === 0 &&
+            !currentModeState.autoPaused &&
+            currentModeState.pausedUntil === undefined
+        ) {
+            return null;
+        }
+
+        const updated = await this.targetModel
+            .findOneAndUpdate(
+                { address: normalizedAddr },
+                { $set: { [`circuitBreaker.${modeKey}`]: emptyCircuitBreakerModeState() } },
+                { returnDocument: "after" }
+            )
+            .lean()
+            .exec();
+        if (!updated) return null;
+
+        const statsMap = await this.getTargetsStatsAggregated();
+        const result = this.mapToTrader(updated, statsMap.get(normalizedAddr));
+        this.eventsGateway.broadcast("target:updated", result);
+        return result;
+    }
+
+    async resetCircuitBreaker(id: string): Promise<TargetTrader> {
+        const resetState: TargetCircuitBreakerState = {
+            live: emptyCircuitBreakerModeState(),
+            dryRun: emptyCircuitBreakerModeState(),
+        };
+        const updated = await this.targetModel
+            .findByIdAndUpdate(
+                id,
+                { $set: { circuitBreaker: resetState } },
+                { returnDocument: "after" }
+            )
+            .lean()
+            .exec();
+        if (!updated) {
+            throw new NotFoundException(`Baleine cible introuvable avec l'ID ${id}`);
+        }
+        const statsMap = await this.getTargetsStatsAggregated();
+        const result = this.mapToTrader(
+            updated,
+            statsMap.get(String(updated.address).toLowerCase())
+        );
+        this.eventsGateway.broadcast("target:updated", result);
+        return result;
+    }
+
     private extractEncryptedWebhook(doc: Record<string, unknown>): string | undefined {
         const rawNotif =
             doc.notifications && typeof doc.notifications === "object"
@@ -490,11 +677,18 @@ export class TargetsService {
         return typeof cipher === "string" && cipher.trim().length > 0 ? cipher.trim() : undefined;
     }
 
+    public mapRawTargetToTrader(
+        rawDoc: unknown,
+        aggregatedStats?: AggregatedTargetStats
+    ): TargetTrader {
+        return this.mapToTrader(rawDoc, aggregatedStats);
+    }
+
     private mapToTrader(
         rawDoc: unknown,
         aggregatedStats?: AggregatedTargetStats,
         decryptedWebhookUrl?: string
-    ): TargetTraderWithHorizon {
+    ): TargetTrader {
         const doc = rawDoc as Record<string, unknown>;
         const baseStats = (doc.stats as TargetTrader["stats"]) || {
             totalCopiedTrades: 0,
@@ -591,8 +785,51 @@ export class TargetsService {
             minPrice: readOptionalNumber(doc.minPrice),
             maxPrice: readOptionalNumber(doc.maxPrice),
             maxResolutionDays: readOptionalNumber(doc.maxResolutionDays),
+            maxSignalAgeSeconds: readOptionalNumber(doc.maxSignalAgeSeconds),
+            maxSpreadPoints: readOptionalNumber(doc.maxSpreadPoints),
+            minOrderbookLiquidityPercent: readOptionalNumber(doc.minOrderbookLiquidityPercent),
+            maxConsecutiveTargetFailures: readOptionalNumber(doc.maxConsecutiveTargetFailures),
+            targetFailureCooldownMinutes: readOptionalNumber(doc.targetFailureCooldownMinutes),
+            adaptiveMinPercent: readOptionalNumber(doc.adaptiveMinPercent),
+            adaptiveMaxPercent: readOptionalNumber(doc.adaptiveMaxPercent),
+            adaptiveThresholdUsdc: readOptionalNumber(doc.adaptiveThresholdUsdc),
+            sizeTiers: Array.isArray(doc.sizeTiers)
+                ? (doc.sizeTiers as SizeMultiplierTier[])
+                : undefined,
+            orderExecutionType: doc.orderExecutionType
+                ? (String(doc.orderExecutionType) as OrderExecutionType)
+                : undefined,
+            makerPostOnly: readOptionalBoolean(doc.makerPostOnly),
+            makerPriceOffsetTicks: readOptionalNumber(doc.makerPriceOffsetTicks),
+            makerRestTimeoutSeconds: readOptionalNumber(doc.makerRestTimeoutSeconds),
+            takeProfitPercent: readOptionalNumber(doc.takeProfitPercent),
+            stopLossPercent: readOptionalNumber(doc.stopLossPercent),
+            trailingStopPercent: readOptionalNumber(doc.trailingStopPercent),
+            maxHoldHours: readOptionalNumber(doc.maxHoldHours),
+            autoScoringExcluded:
+                typeof doc.autoScoringExcluded === "boolean" ? doc.autoScoringExcluded : undefined,
             simulationMode: typeof doc.simulationMode === "boolean" ? doc.simulationMode : false,
             notifications,
+            ...(doc.circuitBreaker && typeof doc.circuitBreaker === "object"
+                ? {
+                      circuitBreaker: {
+                          live: normalizeCircuitBreakerModeState(
+                              (doc.circuitBreaker as Record<string, unknown>).live
+                          ),
+                          dryRun: normalizeCircuitBreakerModeState(
+                              (doc.circuitBreaker as Record<string, unknown>).dryRun
+                          ),
+                      },
+                  }
+                : {}),
+            ...(doc.scoring && typeof doc.scoring === "object"
+                ? (() => {
+                      const parsed = TargetScoringSnapshotSchema.safeParse(doc.scoring);
+                      return parsed.success
+                          ? { scoring: parsed.data as TargetScoringSnapshot }
+                          : {};
+                  })()
+                : {}),
             stats,
             createdAt: doc.createdAt instanceof Date ? doc.createdAt.getTime() : Date.now(),
             updatedAt: doc.updatedAt instanceof Date ? doc.updatedAt.getTime() : Date.now(),

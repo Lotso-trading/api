@@ -1,16 +1,18 @@
 import {
     DEFAULT_RISK_CONFIG,
+    DEFAULT_WHALE_SCORING_CONFIG,
     type MinTradeBehavior,
+    type OrderExecutionType,
+    type RiskConfig,
     type SellExitStrategy,
+    type SizeMultiplierTier,
     type SizingMode,
+    type UpdateRiskConfigInput,
+    WhaleScoringConfigSchema,
 } from "@lotso-trading/shared";
 import { BadRequestException, Injectable, type OnModuleInit } from "@nestjs/common";
 import { InjectModel } from "@nestjs/mongoose";
 import type { Model } from "mongoose";
-import type {
-    RiskConfigWithHorizon,
-    UpdateRiskConfigWithHorizon,
-} from "../../common/utils/risk-extension.util.ts";
 import { type ConfigDocument, ConfigModel } from "../../database/schemas/config.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import { MetricsService } from "../metrics/metrics.service.ts";
@@ -34,13 +36,42 @@ const EDITABLE_CONFIG_FIELDS = [
     "maxOpenPositions",
     "maxDailyLossUsdc",
     "maxResolutionDays",
+    "maxSignalAgeSeconds",
+    "maxSpreadPoints",
+    "minOrderbookLiquidityPercent",
+    "maxConsecutiveTargetFailures",
+    "targetFailureCooldownMinutes",
     "allowMarketAccumulation",
+    "allowExitsWhilePaused",
     "minPrice",
     "maxPrice",
     "copySellOrders",
     "sellExitStrategy",
     "sellExitPercent",
     "autoRedeemEnabled",
+    "hybridClobSellEnabled",
+    "hybridClobSellMinPrice",
+    "expiredPositionReleaseMinutes",
+    "adaptiveMinPercent",
+    "adaptiveMaxPercent",
+    "adaptiveThresholdUsdc",
+    "sizeTiers",
+    "dynamicSizingEnabled",
+    "dynamicMinMultiplier",
+    "dynamicMaxMultiplier",
+    "lossReductionPercent",
+    "lossGraceCount",
+    "winBoostPercent",
+    "winGraceCount",
+    "maxWinBoostSteps",
+    "orderExecutionType",
+    "makerPostOnly",
+    "makerPriceOffsetTicks",
+    "makerRestTimeoutSeconds",
+    "takeProfitPercent",
+    "stopLossPercent",
+    "trailingStopPercent",
+    "maxHoldHours",
     "dryRun",
     "simulatedBalanceUsdc",
     "maxAllocatedCapitalUsdc",
@@ -87,7 +118,7 @@ export class BotConfigService implements OnModuleInit {
         });
     }
 
-    private emitDashboardConfigUpdate(cfg: RiskConfigWithHorizon): void {
+    private emitDashboardConfigUpdate(cfg: RiskConfig): void {
         const gateway = this.eventsGateway as unknown as {
             sendToDashboards?: (event: string, payload: unknown) => void;
             broadcast: (event: string, payload: unknown) => void;
@@ -200,9 +231,14 @@ export class BotConfigService implements OnModuleInit {
         this.emitDashboardConfigUpdate(cfg);
     }
 
-    private mapToRiskConfig(
-        doc: Record<string, unknown> | null | undefined
-    ): RiskConfigWithHorizon {
+    private mapToRiskConfig(doc: Record<string, unknown> | null | undefined): RiskConfig {
+        const parsedScoring = WhaleScoringConfigSchema.safeParse({
+            ...DEFAULT_WHALE_SCORING_CONFIG,
+            ...(doc?.whaleScoringConfig && typeof doc.whaleScoringConfig === "object"
+                ? (doc.whaleScoringConfig as Record<string, unknown>)
+                : {}),
+        });
+
         return {
             sizingMode: (doc?.sizingMode as SizingMode) ?? DEFAULT_RISK_CONFIG.sizingMode,
             balancePercentPerTrade: Number(
@@ -217,7 +253,9 @@ export class BotConfigService implements OnModuleInit {
             maxSlippagePercent: Number(
                 doc?.maxSlippagePercent ?? DEFAULT_RISK_CONFIG.maxSlippagePercent
             ),
-            maxNegativeSlippagePercent: Number(doc?.maxNegativeSlippagePercent ?? 5.0),
+            maxNegativeSlippagePercent: Number(
+                doc?.maxNegativeSlippagePercent ?? DEFAULT_RISK_CONFIG.maxNegativeSlippagePercent
+            ),
             rejectWhenOrderbookUnavailable: Boolean(
                 doc?.rejectWhenOrderbookUnavailable ??
                     DEFAULT_RISK_CONFIG.rejectWhenOrderbookUnavailable
@@ -245,9 +283,30 @@ export class BotConfigService implements OnModuleInit {
             ),
             maxOpenPositions: Number(doc?.maxOpenPositions ?? DEFAULT_RISK_CONFIG.maxOpenPositions),
             maxDailyLossUsdc: Number(doc?.maxDailyLossUsdc ?? DEFAULT_RISK_CONFIG.maxDailyLossUsdc),
-            maxResolutionDays: Number(doc?.maxResolutionDays ?? 0),
+            maxResolutionDays: Number(
+                doc?.maxResolutionDays ?? DEFAULT_RISK_CONFIG.maxResolutionDays
+            ),
+            maxSignalAgeSeconds: Number(
+                doc?.maxSignalAgeSeconds ?? DEFAULT_RISK_CONFIG.maxSignalAgeSeconds
+            ),
+            maxSpreadPoints: Number(doc?.maxSpreadPoints ?? DEFAULT_RISK_CONFIG.maxSpreadPoints),
+            minOrderbookLiquidityPercent: Number(
+                doc?.minOrderbookLiquidityPercent ??
+                    DEFAULT_RISK_CONFIG.minOrderbookLiquidityPercent
+            ),
+            maxConsecutiveTargetFailures: Number(
+                doc?.maxConsecutiveTargetFailures ??
+                    DEFAULT_RISK_CONFIG.maxConsecutiveTargetFailures
+            ),
+            targetFailureCooldownMinutes: Number(
+                doc?.targetFailureCooldownMinutes ??
+                    DEFAULT_RISK_CONFIG.targetFailureCooldownMinutes
+            ),
             allowMarketAccumulation: Boolean(
                 doc?.allowMarketAccumulation ?? DEFAULT_RISK_CONFIG.allowMarketAccumulation
+            ),
+            allowExitsWhilePaused: Boolean(
+                doc?.allowExitsWhilePaused ?? DEFAULT_RISK_CONFIG.allowExitsWhilePaused
             ),
             minPrice: Number(doc?.minPrice ?? DEFAULT_RISK_CONFIG.minPrice),
             maxPrice: Number(doc?.maxPrice ?? DEFAULT_RISK_CONFIG.maxPrice),
@@ -258,6 +317,65 @@ export class BotConfigService implements OnModuleInit {
             autoRedeemEnabled: Boolean(
                 doc?.autoRedeemEnabled ?? DEFAULT_RISK_CONFIG.autoRedeemEnabled
             ),
+            hybridClobSellEnabled: Boolean(
+                doc?.hybridClobSellEnabled ?? DEFAULT_RISK_CONFIG.hybridClobSellEnabled
+            ),
+            hybridClobSellMinPrice: Number(
+                doc?.hybridClobSellMinPrice ?? DEFAULT_RISK_CONFIG.hybridClobSellMinPrice
+            ),
+            expiredPositionReleaseMinutes: Number(
+                doc?.expiredPositionReleaseMinutes ??
+                    DEFAULT_RISK_CONFIG.expiredPositionReleaseMinutes
+            ),
+            whaleScoringConfig: parsedScoring.success
+                ? parsedScoring.data
+                : DEFAULT_WHALE_SCORING_CONFIG,
+            adaptiveMinPercent: Number(
+                doc?.adaptiveMinPercent ?? DEFAULT_RISK_CONFIG.adaptiveMinPercent
+            ),
+            adaptiveMaxPercent: Number(
+                doc?.adaptiveMaxPercent ?? DEFAULT_RISK_CONFIG.adaptiveMaxPercent
+            ),
+            adaptiveThresholdUsdc: Number(
+                doc?.adaptiveThresholdUsdc ?? DEFAULT_RISK_CONFIG.adaptiveThresholdUsdc
+            ),
+            sizeTiers: Array.isArray(doc?.sizeTiers)
+                ? (doc.sizeTiers as SizeMultiplierTier[])
+                : DEFAULT_RISK_CONFIG.sizeTiers,
+            dynamicSizingEnabled: Boolean(
+                doc?.dynamicSizingEnabled ?? DEFAULT_RISK_CONFIG.dynamicSizingEnabled
+            ),
+            dynamicMinMultiplier: Number(
+                doc?.dynamicMinMultiplier ?? DEFAULT_RISK_CONFIG.dynamicMinMultiplier
+            ),
+            dynamicMaxMultiplier: Number(
+                doc?.dynamicMaxMultiplier ?? DEFAULT_RISK_CONFIG.dynamicMaxMultiplier
+            ),
+            lossReductionPercent: Number(
+                doc?.lossReductionPercent ?? DEFAULT_RISK_CONFIG.lossReductionPercent
+            ),
+            lossGraceCount: Number(doc?.lossGraceCount ?? DEFAULT_RISK_CONFIG.lossGraceCount),
+            winBoostPercent: Number(doc?.winBoostPercent ?? DEFAULT_RISK_CONFIG.winBoostPercent),
+            winGraceCount: Number(doc?.winGraceCount ?? DEFAULT_RISK_CONFIG.winGraceCount),
+            maxWinBoostSteps: Number(doc?.maxWinBoostSteps ?? DEFAULT_RISK_CONFIG.maxWinBoostSteps),
+            orderExecutionType:
+                (doc?.orderExecutionType as OrderExecutionType) ??
+                DEFAULT_RISK_CONFIG.orderExecutionType,
+            makerPostOnly: Boolean(doc?.makerPostOnly ?? DEFAULT_RISK_CONFIG.makerPostOnly),
+            makerPriceOffsetTicks: Number(
+                doc?.makerPriceOffsetTicks ?? DEFAULT_RISK_CONFIG.makerPriceOffsetTicks
+            ),
+            makerRestTimeoutSeconds: Number(
+                doc?.makerRestTimeoutSeconds ?? DEFAULT_RISK_CONFIG.makerRestTimeoutSeconds
+            ),
+            takeProfitPercent: Number(
+                doc?.takeProfitPercent ?? DEFAULT_RISK_CONFIG.takeProfitPercent
+            ),
+            stopLossPercent: Number(doc?.stopLossPercent ?? DEFAULT_RISK_CONFIG.stopLossPercent),
+            trailingStopPercent: Number(
+                doc?.trailingStopPercent ?? DEFAULT_RISK_CONFIG.trailingStopPercent
+            ),
+            maxHoldHours: Number(doc?.maxHoldHours ?? DEFAULT_RISK_CONFIG.maxHoldHours),
             // Mode d'exécution piloté par la configuration persistée en MongoDB (`configs.dryRun`)
             dryRun: this.getEffectiveDryRun(),
             simulatedBalanceUsdc: Number(
@@ -274,7 +392,7 @@ export class BotConfigService implements OnModuleInit {
         };
     }
 
-    async getConfig(): Promise<RiskConfigWithHorizon> {
+    async getConfig(): Promise<RiskConfig> {
         let doc = await this.configModel.findOne({ key: "singleton" }).lean().exec();
         if (!doc) {
             const created = new this.configModel({
@@ -294,7 +412,7 @@ export class BotConfigService implements OnModuleInit {
         return this.mapToRiskConfig(doc as unknown as Record<string, unknown>);
     }
 
-    async updateConfig(dto: UpdateRiskConfigWithHorizon): Promise<RiskConfigWithHorizon> {
+    async updateConfig(dto: UpdateRiskConfigInput): Promise<RiskConfig> {
         const current = await this.getConfig();
 
         const nextMinPrice = dto.minPrice ?? current.minPrice;
@@ -305,12 +423,27 @@ export class BotConfigService implements OnModuleInit {
             );
         }
 
+        const nextAdaptiveMin = dto.adaptiveMinPercent ?? current.adaptiveMinPercent;
+        const nextAdaptiveMax = dto.adaptiveMaxPercent ?? current.adaptiveMaxPercent;
+        if (nextAdaptiveMin > nextAdaptiveMax) {
+            throw new BadRequestException(
+                `adaptiveMinPercent (${nextAdaptiveMin}) doit être <= adaptiveMaxPercent (${nextAdaptiveMax}).`
+            );
+        }
+
         const setFields: Record<string, unknown> = {};
         for (const key of EDITABLE_CONFIG_FIELDS) {
             const val = dto[key];
             if (val !== undefined) {
                 setFields[key] = val;
             }
+        }
+        if (dto.whaleScoringConfig !== undefined) {
+            setFields.whaleScoringConfig = WhaleScoringConfigSchema.parse({
+                ...DEFAULT_WHALE_SCORING_CONFIG,
+                ...current.whaleScoringConfig,
+                ...dto.whaleScoringConfig,
+            });
         }
 
         const updated =

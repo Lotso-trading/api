@@ -5,6 +5,7 @@ import { PositionModel, PositionSchema } from "../../database/schemas/position.s
 import { TargetModel, TargetSchema } from "../../database/schemas/target.schema.ts";
 import { TargetsController } from "./targets.controller.ts";
 import { TargetsService } from "./targets.service.ts";
+import { WhaleScoringService } from "./whale-scoring.service.ts";
 
 @Module({
     imports: [
@@ -14,7 +15,11 @@ import { TargetsService } from "./targets.service.ts";
         ]),
     ],
     controllers: [TargetsController],
-    providers: [TargetsService, { provide: TARGETS_SERVICE_TOKEN, useExisting: TargetsService }],
-    exports: [TargetsService, TARGETS_SERVICE_TOKEN],
+    providers: [
+        TargetsService,
+        WhaleScoringService,
+        { provide: TARGETS_SERVICE_TOKEN, useExisting: TargetsService },
+    ],
+    exports: [TargetsService, WhaleScoringService, TARGETS_SERVICE_TOKEN],
 })
 export class TargetsModule {}

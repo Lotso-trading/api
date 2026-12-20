@@ -821,6 +821,8 @@ export class PositionsService implements OnModuleInit {
                 currentMarketValueUsdc: trade.costUsdc,
                 unrealizedPnlUsdc: 0,
                 unrealizedPnlPercent: 0,
+                peakMarketPrice: trade.executedPrice,
+                peakMarketPriceAt: trade.executedAt,
                 targetAddress: trade.targetAddress.toLowerCase(),
                 openedAt: trade.executedAt,
                 updatedAt: trade.executedAt,
@@ -837,6 +839,11 @@ export class PositionsService implements OnModuleInit {
             existing.totalInvestedUsdc = newTotalInvested;
             existing.avgEntryPrice = newAvgPrice;
             existing.currentMarketPrice = trade.executedPrice;
+            const prevPeak = Number(existing.peakMarketPrice ?? existing.avgEntryPrice ?? 0);
+            if (trade.executedPrice >= prevPeak) {
+                existing.peakMarketPrice = trade.executedPrice;
+                existing.peakMarketPriceAt = trade.executedAt;
+            }
             existing.currentMarketValueUsdc = newTotalShares * trade.executedPrice;
             existing.unrealizedPnlUsdc = existing.currentMarketValueUsdc - newTotalInvested;
             existing.unrealizedPnlPercent =
@@ -959,6 +966,9 @@ export class PositionsService implements OnModuleInit {
         if (trade.assetAddress) {
             query.assetAddress = trade.assetAddress.toLowerCase();
         }
+        if (trade.targetAddress) {
+            query.targetAddress = trade.targetAddress.toLowerCase();
+        }
         const existing = await this.positionModel.findOne(query);
 
         if (!existing) return null;
@@ -967,6 +977,11 @@ export class PositionsService implements OnModuleInit {
         if (remainingShares === 0) {
             const proceeds = Math.round(trade.costUsdc * 100) / 100;
             const realizedPnlUsdc = proceeds - existing.totalInvestedUsdc;
+            const effectiveCloseReason = trade.exitReason ?? "WHALE_SELL";
+            const settleTxHash =
+                effectiveCloseReason === "RESOLVED_WIN"
+                    ? trade.transactionHash || "clob_exit"
+                    : undefined;
 
             const updated = await this.positionModel.findOneAndUpdate(
                 {
@@ -976,9 +991,10 @@ export class PositionsService implements OnModuleInit {
                 {
                     $set: {
                         status: "CLOSED",
-                        closeReason: "WHALE_SELL",
+                        closeReason: effectiveCloseReason,
                         settledPayoutUsdc: proceeds,
                         realizedPnlUsdc: Number(realizedPnlUsdc.toFixed(2)),
+                        ...(settleTxHash ? { settleTxHash } : {}),
                         currentMarketPrice: trade.executedPrice,
                         currentMarketValueUsdc: proceeds,
                         unrealizedPnlUsdc: 0,
@@ -996,7 +1012,7 @@ export class PositionsService implements OnModuleInit {
             const closedPayload = {
                 conditionId: trade.conditionId,
                 positionId: updated.positionId,
-                closeReason: "WHALE_SELL",
+                closeReason: effectiveCloseReason,
                 settledPayoutUsdc: proceeds,
                 realizedPnlUsdc: updated.realizedPnlUsdc,
                 position: mapped,
@@ -1043,6 +1059,76 @@ export class PositionsService implements OnModuleInit {
         return result;
     }
 
+    async updateMarkPrices(
+        items: ReadonlyArray<{
+            conditionId: string;
+            assetAddress: string;
+            isDryRun: boolean;
+            currentMarketPrice: number;
+            peakMarketPrice: number;
+            peakMarketPriceAt: number;
+        }>
+    ): Promise<{ updatedCount: number }> {
+        let updatedCount = 0;
+        const now = Date.now();
+
+        for (const item of items) {
+            const normalizedAsset = item.assetAddress.toLowerCase();
+            const existing = await this.positionModel.findOne({
+                conditionId: item.conditionId,
+                assetAddress: normalizedAsset,
+                status: { $ne: "CLOSED" },
+                ...buildDryRunFilter(item.isDryRun),
+            });
+            if (!existing) continue;
+
+            const prevPeak = Number(
+                existing.peakMarketPrice ?? existing.avgEntryPrice ?? item.currentMarketPrice
+            );
+            const nextPeak = Math.max(prevPeak, item.peakMarketPrice, item.currentMarketPrice);
+            const nextPeakAt =
+                nextPeak > prevPeak
+                    ? item.peakMarketPriceAt
+                    : (existing.peakMarketPriceAt ?? item.peakMarketPriceAt);
+
+            const totalShares = Number(existing.totalShares || 0);
+            const totalInvested = Number(existing.totalInvestedUsdc || 0);
+            const currentValue = totalShares * item.currentMarketPrice;
+            const unrealizedPnl = currentValue - totalInvested;
+            const unrealizedPct = totalInvested > 0 ? (unrealizedPnl / totalInvested) * 100 : 0;
+
+            const updated = await this.positionModel.findOneAndUpdate(
+                { _id: existing._id, status: { $ne: "CLOSED" } },
+                {
+                    $set: {
+                        currentMarketPrice: item.currentMarketPrice,
+                        currentMarketValueUsdc: currentValue,
+                        unrealizedPnlUsdc: unrealizedPnl,
+                        unrealizedPnlPercent: unrealizedPct,
+                        peakMarketPrice: nextPeak,
+                        peakMarketPriceAt: nextPeakAt,
+                        updatedAt: now,
+                    },
+                },
+                { returnDocument: "after" }
+            );
+            if (updated) {
+                updatedCount++;
+                const mapped = this.mapToPosition(
+                    typeof (updated as unknown as { toObject?: () => unknown }).toObject ===
+                        "function"
+                        ? (updated as unknown as { toObject: () => unknown }).toObject()
+                        : updated
+                );
+                if (matchesActiveExecutionMode(mapped.isDryRun, this.eventsGateway)) {
+                    this.eventsGateway.broadcast("position:updated", mapped);
+                }
+            }
+        }
+
+        return { updatedCount };
+    }
+
     async clearPositions(onlyDryRun = true): Promise<void> {
         const filter = onlyDryRun ? { isDryRun: { $ne: false } } : {};
         await this.positionModel.deleteMany(filter);
@@ -1087,6 +1173,12 @@ export class PositionsService implements OnModuleInit {
             currentMarketValueUsdc: Number(doc.currentMarketValueUsdc),
             unrealizedPnlUsdc: Number(doc.unrealizedPnlUsdc),
             unrealizedPnlPercent: Number(doc.unrealizedPnlPercent),
+            ...(doc.peakMarketPrice !== undefined && doc.peakMarketPrice !== null
+                ? { peakMarketPrice: Number(doc.peakMarketPrice) }
+                : {}),
+            ...(doc.peakMarketPriceAt !== undefined && doc.peakMarketPriceAt !== null
+                ? { peakMarketPriceAt: Number(doc.peakMarketPriceAt) }
+                : {}),
             targetAddress: String(doc.targetAddress),
             openedAt: Number(doc.openedAt),
             updatedAt: Number(doc.updatedAt),

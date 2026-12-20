@@ -69,20 +69,6 @@ function toMs(raw: unknown): number {
     return 0;
 }
 
-function resolveRejectionCategoryWithExtensions(reason?: string): RejectionCategory {
-    if (reason?.startsWith("HORIZON_TROP_LOINTAIN")) {
-        return "RISK_LIMITS";
-    }
-    if (
-        reason?.startsWith("SLIPPAGE_EXCESSIF_NEGATIF") ||
-        reason?.startsWith("SPREAD_EXCESSIF") ||
-        reason?.startsWith("LIQUIDITE_INSUFFISANTE_SOUS_SLIPPAGE")
-    ) {
-        return "SLIPPAGE";
-    }
-    return classifyRejectionCategory(reason);
-}
-
 function makeMarketOutcomeKey(conditionId: string, outcomeLabel?: string): string {
     return `${conditionId.trim().toLowerCase()}::${(outcomeLabel || "Yes").trim().toLowerCase()}`;
 }
@@ -1223,8 +1209,7 @@ export async function buildPerformanceDashboardsStreaming(params: {
         potentialPnlUsdc?: number;
         isUnrealizedPotential: boolean;
     } => {
-        const category =
-            item.rejectionCategory ?? resolveRejectionCategoryWithExtensions(item.rejectionReason);
+        const category = item.rejectionCategory ?? classifyRejectionCategory(item.rejectionReason);
 
         let intendedOrderUsdc = Number(item.intendedOrderUsdc || 0);
         let intendedShares = Number(item.intendedShares || 0);

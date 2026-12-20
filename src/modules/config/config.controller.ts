@@ -1,11 +1,12 @@
-import type {
-    WalletAdjustmentInput,
-    WalletDepositInput,
-    WalletWithdrawInput,
-} from "@lotso-trading/shared";
 import {
+    type RiskConfig,
+    type UpdateRiskConfigInput,
+    UpdateRiskConfigInputSchema,
+    type WalletAdjustmentInput,
     WalletAdjustmentInputSchema,
+    type WalletDepositInput,
     WalletDepositInputSchema,
+    type WalletWithdrawInput,
     WalletWithdrawInputSchema,
 } from "@lotso-trading/shared";
 import { Body, Controller, ForbiddenException, Get, Post, Put, Req } from "@nestjs/common";
@@ -13,11 +14,6 @@ import { z } from "zod";
 import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
-import {
-    ExtendedUpdateRiskConfigInputSchema,
-    type RiskConfigWithHorizon,
-    type UpdateRiskConfigWithHorizon,
-} from "../../common/utils/risk-extension.util.ts";
 import { BotConfigService } from "./config.service.ts";
 
 export const HeartbeatInputSchema = z
@@ -35,17 +31,17 @@ export class ConfigController {
 
     @Public()
     @Get()
-    async getConfig(): Promise<RiskConfigWithHorizon> {
+    async getConfig(): Promise<RiskConfig> {
         return await this.configService.getConfig();
     }
 
     @AllowedRoles("ADMIN", "OPERATOR")
     @Put()
     async updateConfig(
-        @Body(new ZodValidationPipe(ExtendedUpdateRiskConfigInputSchema))
-        dto: UpdateRiskConfigWithHorizon,
+        @Body(new ZodValidationPipe(UpdateRiskConfigInputSchema))
+        dto: UpdateRiskConfigInput,
         @Req() req?: RequestWithAuth
-    ): Promise<RiskConfigWithHorizon> {
+    ): Promise<RiskConfig> {
         const userRole = req?.auth?.userRole;
         if (userRole !== "ADMIN" && userRole !== "OPERATOR") {
             throw new ForbiddenException("Privilèges insuffisants pour modifier la configuration.");

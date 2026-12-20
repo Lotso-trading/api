@@ -86,11 +86,24 @@ export class WhaleTradesService {
     }
 
     async recordWhaleTrade(dto: WhaleTradeRecord): Promise<WhaleTradeRecord> {
+        const normalizedTarget = dto.targetAddress.toLowerCase();
+        const normalizedAsset = dto.assetAddress?.toLowerCase();
         const existing = await this.whaleTradeModel
             .findOne({
                 $or: [
                     { detectedTradeId: dto.detectedTradeId },
-                    ...(dto.transactionHash ? [{ transactionHash: dto.transactionHash }] : []),
+                    ...(dto.transactionHash
+                        ? [
+                              {
+                                  transactionHash: dto.transactionHash,
+                                  targetAddress: normalizedTarget,
+                                  ...(normalizedAsset ? { assetAddress: normalizedAsset } : {}),
+                                  side: dto.side,
+                                  price: dto.price,
+                                  sizeShares: dto.sizeShares,
+                              },
+                          ]
+                        : []),
                 ],
             })
             .lean()

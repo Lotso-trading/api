@@ -76,6 +76,8 @@ export interface GlobalMetrics {
     availableCashUsdc: number;
     totalPortfolioValueUsdc: number;
     activeTargetsCount: number;
+    consecutiveWins: number;
+    consecutiveLosses: number;
 }
 
 const GRANULARITY_DATE_FORMAT: Record<PeriodGranularity, string> = {
@@ -1073,6 +1075,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
         }
         const currentPositionsValueUsdc = Number(positionStats.totalCurrentValue || 0);
         const totalPortfolioValueUsdc = availableCashUsdc + currentPositionsValueUsdc;
+        const streaks = await this.computeClosedStreaks(dryFilter);
 
         return {
             totalTradedVolumeUsdc: Number(tradeStats.totalVolume || 0),
@@ -1091,7 +1094,89 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
             availableCashUsdc,
             totalPortfolioValueUsdc,
             activeTargetsCount,
+            consecutiveWins: streaks.consecutiveWins,
+            consecutiveLosses: streaks.consecutiveLosses,
         };
+    }
+
+    private async computeClosedStreaks(
+        dryFilter: Record<string, unknown>
+    ): Promise<{ consecutiveWins: number; consecutiveLosses: number }> {
+        if (typeof this.positionModel?.find !== "function") {
+            return { consecutiveWins: 0, consecutiveLosses: 0 };
+        }
+        try {
+            const rawQuery = this.positionModel.find({
+                status: "CLOSED",
+                ...dryFilter,
+            });
+            const queryObj = rawQuery as unknown as {
+                sort?: (s: unknown) => unknown;
+                select?: (p: unknown) => unknown;
+                limit?: (n: number) => unknown;
+                lean?: () => { exec?: () => Promise<Array<Record<string, unknown>>> };
+                exec?: () => Promise<Array<Record<string, unknown>>>;
+            };
+            if (typeof queryObj.sort !== "function") {
+                return { consecutiveWins: 0, consecutiveLosses: 0 };
+            }
+            let cursor: unknown = queryObj.sort({ closedAt: -1, updatedAt: -1 });
+            if (
+                cursor &&
+                typeof (cursor as { select?: (p: unknown) => unknown }).select === "function"
+            ) {
+                cursor = (cursor as { select: (p: unknown) => unknown }).select({
+                    closeReason: 1,
+                    realizedPnlUsdc: 1,
+                });
+            }
+            if (
+                cursor &&
+                typeof (cursor as { limit?: (n: number) => unknown }).limit === "function"
+            ) {
+                cursor = (cursor as { limit: (n: number) => unknown }).limit(100);
+            }
+            if (cursor && typeof (cursor as { lean?: () => unknown }).lean === "function") {
+                cursor = (cursor as { lean: () => unknown }).lean();
+            }
+            const docs =
+                cursor &&
+                typeof (cursor as { exec?: () => Promise<Array<Record<string, unknown>>> }).exec ===
+                    "function"
+                    ? await (
+                          cursor as { exec: () => Promise<Array<Record<string, unknown>>> }
+                      ).exec()
+                    : Array.isArray(cursor)
+                      ? (cursor as Array<Record<string, unknown>>)
+                      : [];
+            if (!Array.isArray(docs) || docs.length === 0) {
+                return { consecutiveWins: 0, consecutiveLosses: 0 };
+            }
+
+            let streakKind: "WIN" | "LOSS" | null = null;
+            let count = 0;
+            for (const doc of docs) {
+                const reason = doc.closeReason ? String(doc.closeReason) : "";
+                if (reason === "RESOLVED_CANCELLED") continue;
+                const isWin = reason === "RESOLVED_WIN" || Number(doc.realizedPnlUsdc ?? 0) > 0;
+                const currentKind: "WIN" | "LOSS" = isWin ? "WIN" : "LOSS";
+                if (streakKind === null) {
+                    streakKind = currentKind;
+                    count = 1;
+                } else if (streakKind === currentKind) {
+                    count++;
+                } else {
+                    break;
+                }
+            }
+            return streakKind === "WIN"
+                ? { consecutiveWins: count, consecutiveLosses: 0 }
+                : streakKind === "LOSS"
+                  ? { consecutiveWins: 0, consecutiveLosses: count }
+                  : { consecutiveWins: 0, consecutiveLosses: 0 };
+        } catch {
+            return { consecutiveWins: 0, consecutiveLosses: 0 };
+        }
     }
 
     private canStreamWhaleTrades(isDryRun: boolean): boolean {

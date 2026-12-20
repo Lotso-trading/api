@@ -765,3 +765,43 @@ Deno.test("PositionsService - recordPositionRedeemed marque toutes les positions
     assertEquals(redeemed.id, "pos_dup_2");
     assertEquals(redeemed.settleTxHash, "sim_tx_multi_1");
 });
+
+Deno.test("PositionsService - recordSell filtre par conditionId, assetAddress et targetAddress", async () => {
+    let capturedQuery: Record<string, unknown> | null = null;
+    const mockPositionModel = {
+        findOne: (query: Record<string, unknown>) => {
+            capturedQuery = query;
+            return Promise.resolve(null);
+        },
+    };
+
+    const service = new PositionsService(
+        mockPositionModel as unknown as Model<PositionDocument>,
+        {} as unknown as Model<TargetDocument>,
+        { broadcast: () => {} } as unknown as EventsGateway,
+        {} as unknown as DiscordNotifierService
+    );
+
+    const res = await service.recordSell({
+        id: "sell-1",
+        detectedTradeId: "det-sell-1",
+        targetAddress: "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        conditionId: "0xcond_shared",
+        assetAddress: "999888777",
+        side: "SELL",
+        targetPrice: 0.6,
+        executedPrice: 0.6,
+        slippagePercent: 0,
+        shares: 20,
+        costUsdc: 12,
+        status: "FILLED",
+        isDryRun: true,
+        executedAt: Date.now(),
+    });
+
+    assertEquals(res, null);
+    const verifiedQuery = capturedQuery as Record<string, unknown> | null;
+    assertEquals(verifiedQuery?.conditionId, "0xcond_shared");
+    assertEquals(verifiedQuery?.assetAddress, "999888777");
+    assertEquals(verifiedQuery?.targetAddress, "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+});

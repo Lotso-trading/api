@@ -1,7 +1,11 @@
 import type {
     MinTradeBehavior,
+    OrderExecutionType,
     SellExitStrategy,
+    SizeMultiplierTier,
     SizingMode,
+    TargetCircuitBreakerState,
+    TargetScoringSnapshot,
     TargetTraderStats,
 } from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
@@ -141,11 +145,71 @@ export class TargetModel {
     @Prop({ required: false })
     maxResolutionDays?: number;
 
+    @Prop({ required: false })
+    maxSignalAgeSeconds?: number;
+
+    @Prop({ required: false })
+    maxSpreadPoints?: number;
+
+    @Prop({ required: false })
+    minOrderbookLiquidityPercent?: number;
+
+    @Prop({ required: false })
+    maxConsecutiveTargetFailures?: number;
+
+    @Prop({ required: false })
+    targetFailureCooldownMinutes?: number;
+
+    @Prop({ required: false })
+    adaptiveMinPercent?: number;
+
+    @Prop({ required: false })
+    adaptiveMaxPercent?: number;
+
+    @Prop({ required: false })
+    adaptiveThresholdUsdc?: number;
+
+    @Prop({ type: [Object], required: false })
+    sizeTiers?: SizeMultiplierTier[];
+
+    @Prop({ type: String, required: false })
+    orderExecutionType?: OrderExecutionType;
+
+    @Prop({ required: false })
+    makerPostOnly?: boolean;
+
+    @Prop({ required: false })
+    makerPriceOffsetTicks?: number;
+
+    @Prop({ required: false })
+    makerRestTimeoutSeconds?: number;
+
+    @Prop({ required: false })
+    takeProfitPercent?: number;
+
+    @Prop({ required: false })
+    stopLossPercent?: number;
+
+    @Prop({ required: false })
+    trailingStopPercent?: number;
+
+    @Prop({ required: false })
+    maxHoldHours?: number;
+
+    @Prop({ required: false, default: false })
+    autoScoringExcluded?: boolean;
+
     @Prop({ required: false, default: false })
     simulationMode?: boolean;
 
     @Prop({ type: TargetNotificationsSchema, required: false })
     notifications?: TargetNotificationsModel;
+
+    @Prop({ type: Object, required: false })
+    circuitBreaker?: TargetCircuitBreakerState;
+
+    @Prop({ type: Object, required: false })
+    scoring?: TargetScoringSnapshot;
 
     @Prop({ type: TargetStatsSchema, default: () => ({}) })
     stats!: TargetStatsModel;
