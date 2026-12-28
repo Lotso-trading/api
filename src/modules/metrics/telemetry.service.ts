@@ -92,7 +92,9 @@ export class TelemetryService {
     private memoryLatest: TelemetrySnapshot | null = null;
     private memoryHistory: TelemetrySnapshot[] = [];
 
-    constructor(@Optional() @Inject(RedisCacheService) private readonly cache?: RedisCacheService) {}
+    constructor(
+        @Optional() @Inject(RedisCacheService) private readonly cache?: RedisCacheService
+    ) {}
 
     private pushMemorySnapshot(snapshot: TelemetrySnapshot): void {
         this.memoryLatest = snapshot;
@@ -106,9 +108,8 @@ export class TelemetryService {
         }
 
         try {
-            const existingHistory = await this.cache.getJson<TelemetrySnapshot[]>(
-                TELEMETRY_HISTORY_KEY
-            );
+            const existingHistory =
+                await this.cache.getJson<TelemetrySnapshot[]>(TELEMETRY_HISTORY_KEY);
             const baseHistory = Array.isArray(existingHistory) ? existingHistory : [];
             const nextHistory = [...baseHistory, snapshot].slice(-TELEMETRY_HISTORY_MAX_ITEMS);
 
