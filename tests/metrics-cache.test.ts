@@ -799,3 +799,103 @@ Deno.test("CacheModule - métadonnées @Global et constructeur 5-args legacy de 
     await legacyService.getPerformanceDashboard(q);
     assertEquals(deps.getCounts().tradeFindCalls, 2);
 });
+
+Deno.test("MetricsService - ignore dirty-throttle sans dashboard connecté ni accès récent", async () => {
+    await withEnvOverrides(
+        {
+            METRICS_REFRESH_INTERVAL_MS: "5000",
+            METRICS_CACHE_TTL_SECONDS: "300",
+            METRICS_REFRESH_ENABLED: "true",
+        },
+        async () => {
+            const cache = new RedisCacheService({ redisUrl: "" });
+            const deps = createMockMetricsDeps();
+            const gateway = new EventsGateway();
+            gateway.setConfiguredDryRun(true);
+            gateway.hasConnectedDashboards = () => false;
+
+            const service = new MetricsService(
+                deps.tradeModel,
+                deps.positionModel,
+                deps.targetModel,
+                deps.configModel,
+                gateway,
+                undefined,
+                undefined,
+                cache
+            );
+
+            try {
+                await service.triggerBackgroundRefresh("startup");
+                assertEquals(deps.getCounts().tradeFindCalls, 1);
+
+                // Simule une rafale d'événements sans viewer actif
+                gateway.broadcast("whale-trade:created", { id: "wt_1" });
+                gateway.broadcast("trade:created", { id: "tr_1" });
+                await new Promise((r) => setTimeout(r, 400));
+
+                assertEquals(deps.getCounts().tradeFindCalls, 1);
+            } finally {
+                service.onModuleDestroy();
+                await cache.onModuleDestroy();
+            }
+        }
+    );
+});
+
+Deno.test("MetricsService - throttle dirty respecte METRICS_REFRESH_INTERVAL_MS (>=60s) et non plus 15s", async () => {
+    await withEnvOverrides(
+        {
+            METRICS_REFRESH_INTERVAL_MS: "60000",
+            METRICS_CACHE_TTL_SECONDS: "300",
+            METRICS_REFRESH_ENABLED: "true",
+        },
+        async () => {
+            const cache = new RedisCacheService({ redisUrl: "" });
+            const deps = createMockMetricsDeps();
+            const gateway = new EventsGateway();
+            gateway.setConfiguredDryRun(true);
+            gateway.hasConnectedDashboards = () => true;
+
+            const service = new MetricsService(
+                deps.tradeModel,
+                deps.positionModel,
+                deps.targetModel,
+                deps.configModel,
+                gateway,
+                undefined,
+                undefined,
+                cache
+            );
+
+            try {
+                await service.triggerBackgroundRefresh("startup");
+                assertEquals(deps.getCounts().tradeFindCalls, 1);
+
+                // Simule un dernier refresh vieux de 20s (> ancien plafond 15s, < 60s configuré)
+                (service as unknown as { lastRefreshCompletedAt: number }).lastRefreshCompletedAt =
+                    Date.now() - 20_000;
+                gateway.broadcast("whale-trade:created", { id: "wt_2" });
+                await new Promise((r) => setTimeout(r, 400));
+                assertEquals(deps.getCounts().tradeFindCalls, 1);
+
+                // Avec un dernier refresh vieux de 61s, le throttle autorise le rafraîchissement
+                const internal = service as unknown as {
+                    dirtyRefreshTimer: ReturnType<typeof setTimeout> | null;
+                    lastRefreshCompletedAt: number;
+                };
+                if (internal.dirtyRefreshTimer !== null) {
+                    clearTimeout(internal.dirtyRefreshTimer);
+                    internal.dirtyRefreshTimer = null;
+                }
+                internal.lastRefreshCompletedAt = Date.now() - 61_000;
+                gateway.broadcast("whale-trade:created", { id: "wt_3" });
+                await new Promise((r) => setTimeout(r, 400));
+                assertEquals(deps.getCounts().tradeFindCalls, 2);
+            } finally {
+                service.onModuleDestroy();
+                await cache.onModuleDestroy();
+            }
+        }
+    );
+});

@@ -200,7 +200,7 @@ const MAX_ACTIVE_CUSTOM_QUERIES = 10;
 const ACTIVE_QUERY_IDLE_TTL_MS = 10 * 60 * 1_000;
 const MAX_COMPACT_SNAPSHOT_ENTRIES = 64;
 const IMMEDIATE_REFRESH_DEBOUNCE_MS = 250;
-const DIRTY_REFRESH_MAX_THROTTLE_MS = 15_000;
+const DIRTY_REFRESH_BACKOFF_MULTIPLIER = 4;
 const ALL_REJECTION_CATEGORIES_COUNT = 5;
 
 const LEGACY_CACHE_INVALIDATING_EVENTS = new Set([
@@ -420,6 +420,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
     private dirty = false;
     private dirtyRevision = 0;
     private lastRefreshCompletedAt = 0;
+    private lastRefreshDurationMs = 0;
     private destroyed = false;
 
     constructor(
@@ -476,6 +477,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
         if (this.refreshTimer === null) {
             this.refreshTimer = setInterval(() => {
+                if (!this.hasActiveDashboardViewer()) {
+                    return;
+                }
                 void this.triggerBackgroundRefresh("interval");
             }, this.cacheConfig.metricsRefreshIntervalMs);
             unrefTimer(this.refreshTimer);
@@ -525,6 +529,22 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
     private recordModeAccess(isDryRun: boolean): void {
         this.lastModeAccessAt.set(isDryRun, Date.now());
+    }
+
+    private hasActiveDashboardViewer(): boolean {
+        if (
+            typeof this.eventsGateway?.hasConnectedDashboards === "function" &&
+            this.eventsGateway.hasConnectedDashboards()
+        ) {
+            return true;
+        }
+        const now = Date.now();
+        for (const accessedAt of this.lastModeAccessAt.values()) {
+            if (now - accessedAt <= ACTIVE_QUERY_IDLE_TTL_MS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     registerActiveDashboardQuery(query: PerformanceDashboardQueryParsed): void {
@@ -613,13 +633,18 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
         if (!this.cacheConfig.metricsRefreshEnabled || this.destroyed) {
             return;
         }
+        if (!this.hasActiveDashboardViewer()) {
+            return;
+        }
         if (this.dirtyRefreshTimer !== null) {
             return;
         }
 
-        const minIntervalMs = Math.min(
+        // Respecte l'intervalle configuré et applique un back-off proportionnel à la durée
+        // du dernier scan afin d'éviter de saturer l'event loop partagée avec le bot.
+        const minIntervalMs = Math.max(
             this.cacheConfig.metricsRefreshIntervalMs,
-            DIRTY_REFRESH_MAX_THROTTLE_MS
+            this.lastRefreshDurationMs * DIRTY_REFRESH_BACKOFF_MULTIPLIER
         );
         const elapsed =
             this.lastRefreshCompletedAt > 0
@@ -632,7 +657,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
         this.dirtyRefreshTimer = setTimeout(() => {
             this.dirtyRefreshTimer = null;
-            if (!this.destroyed && this.dirty) {
+            if (!this.destroyed && this.dirty && this.hasActiveDashboardViewer()) {
                 void this.triggerBackgroundRefresh("dirty-throttle");
             }
         }, delayMs);
@@ -827,7 +852,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
                 this.notifyDashboardCacheRefreshed({ ...meta, isDryRun });
             }
 
+            const refreshDurationMs = Date.now() - startedAt;
             this.lastRefreshCompletedAt = Date.now();
+            this.lastRefreshDurationMs = refreshDurationMs;
             if (this.dirtyRevision === cycleDirtyRev) {
                 this.dirty = false;
             }
