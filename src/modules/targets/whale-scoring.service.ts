@@ -32,10 +32,28 @@ import type { LogsService } from "../logs/logs.service.ts";
 import type { WebNotificationsService } from "../web-notifications/web-notifications.service.ts";
 import { TargetsService } from "./targets.service.ts";
 
-const POLYMARKET_DATA_API_URL = "https://data-api.polymarket.com";
+const POLYMARKET_DATA_API_V2_URL = "https://data-api.polymarket.com/v2";
 const CLOSED_POSITIONS_PAGE_LIMIT = 50;
+const REDEEMABLE_PAGE_LIMIT = 100;
 const MAX_CLOSED_POSITIONS_TO_FETCH = 500;
+const MAX_REDEEMABLE_SCAN_TO_FETCH = 2_000;
 const SCHEDULER_CHECK_INTERVAL_MS = 60_000;
+
+interface KeyedClosedTradeSample extends ClosedTradeSample {
+    readonly tokenId?: string;
+}
+
+function parseFiniteNumber(raw: unknown): number | null {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+}
+
+function parseUnixTimestampMs(raw: unknown): number {
+    const num = parseFiniteNumber(raw);
+    if (num === null || num <= 0) return 0;
+    return num < 10_000_000_000 ? num * 1000 : num;
+}
 
 export interface ClosedTradeSample {
     readonly realizedPnlUsdc: number;
@@ -424,7 +442,7 @@ export class WhaleScoringService implements OnModuleInit, OnModuleDestroy {
 
         const nowMs = Date.now();
         const cutoffMs = nowMs - scoringCfg.lookbackDays * 86_400_000;
-        let samples = await this.fetchPolymarketClosedPositions(queryUser, cutoffMs);
+        let samples = await this.fetchPolymarketResolvedPositions(queryUser, cutoffMs);
         if (samples === null) {
             samples = await this.loadFallbackWhaleTrades(targetAddr, cutoffMs);
         }
@@ -480,66 +498,244 @@ export class WhaleScoringService implements OnModuleInit, OnModuleDestroy {
         return mapped;
     }
 
-    private async fetchPolymarketClosedPositions(
+    private async fetchPolymarketPositionsPage(
+        userAddress: string,
+        status: "CLOSED" | "REDEEMABLE",
+        limit: number,
+        cursor: string | null
+    ): Promise<{ rows: unknown[]; hasMore: boolean; nextCursor: string | null } | null> {
+        const params = new URLSearchParams({
+            user: userAddress,
+            status,
+            sort_by: "TIMESTAMP",
+            sort_direction: "DESC",
+            limit: String(limit),
+        });
+        if (cursor) {
+            params.set("cursor", cursor);
+        }
+        const url = `${POLYMARKET_DATA_API_V2_URL}/positions?${params.toString()}`;
+        const res = await this.fetchFn(url, {
+            signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) return null;
+        const json = (await res.json()) as unknown;
+        const payload =
+            json && typeof json === "object" && !Array.isArray(json)
+                ? (json as {
+                      data?: unknown[];
+                      pagination?: {
+                          has_more?: boolean;
+                          next_cursor?: string | null;
+                      };
+                  })
+                : null;
+        const rows = Array.isArray(payload?.data) ? payload.data : [];
+        const hasMore = payload?.pagination?.has_more === true;
+        const nextCursor =
+            typeof payload?.pagination?.next_cursor === "string" &&
+            payload.pagination.next_cursor.length > 0
+                ? payload.pagination.next_cursor
+                : null;
+        return { rows, hasMore, nextCursor };
+    }
+
+    private async fetchPolymarketClosedStatusPositions(
         userAddress: string,
         cutoffMs: number
-    ): Promise<ClosedTradeSample[] | null> {
-        const samples: ClosedTradeSample[] = [];
+    ): Promise<KeyedClosedTradeSample[] | null> {
+        const samples: KeyedClosedTradeSample[] = [];
         try {
-            let offset = 0;
-            while (offset < MAX_CLOSED_POSITIONS_TO_FETCH) {
-                const url = `${POLYMARKET_DATA_API_URL}/closed-positions?user=${encodeURIComponent(
-                    userAddress
-                )}&sortBy=TIMESTAMP&sortDirection=DESC&limit=${CLOSED_POSITIONS_PAGE_LIMIT}&offset=${offset}`;
-                const res = await this.fetchFn(url, {
-                    signal: AbortSignal.timeout(5000),
-                });
-                if (!res.ok) {
-                    return offset === 0 ? null : samples;
+            let fetchedCount = 0;
+            let cursor: string | null = null;
+            while (fetchedCount < MAX_CLOSED_POSITIONS_TO_FETCH) {
+                const pageLimit = Math.min(
+                    CLOSED_POSITIONS_PAGE_LIMIT,
+                    MAX_CLOSED_POSITIONS_TO_FETCH - fetchedCount
+                );
+                const page = await this.fetchPolymarketPositionsPage(
+                    userAddress,
+                    "CLOSED",
+                    pageLimit,
+                    cursor
+                );
+                if (!page) {
+                    return fetchedCount === 0 ? null : samples;
                 }
-                const json = (await res.json()) as unknown;
-                const rows = Array.isArray(json)
-                    ? json
-                    : Array.isArray((json as { data?: unknown[] })?.data)
-                      ? (json as { data: unknown[] }).data
-                      : [];
-                if (rows.length === 0) break;
+                if (page.rows.length === 0) break;
 
+                fetchedCount += page.rows.length;
                 let reachedCutoff = false;
-                for (const row of rows) {
+                for (const row of page.rows) {
                     if (!row || typeof row !== "object") continue;
                     const item = row as Record<string, unknown>;
-                    const rawTs = Number(item.timestamp ?? item.closedAt ?? 0);
-                    const closedAt =
-                        Number.isFinite(rawTs) && rawTs > 0
-                            ? rawTs < 10_000_000_000
-                                ? rawTs * 1000
-                                : rawTs
-                            : 0;
+                    const closedAt = parseUnixTimestampMs(item.last_event_at);
                     if (closedAt <= 0) continue;
                     if (closedAt < cutoffMs) {
                         reachedCutoff = true;
                         continue;
                     }
-                    const realizedPnlUsdc = Number(item.realizedPnl ?? item.pnl ?? 0);
-                    const costUsdc = Number(item.totalBought ?? item.initialValue ?? 0);
-                    if (!Number.isFinite(realizedPnlUsdc)) continue;
+                    const realizedPnlUsdc = parseFiniteNumber(item.realized_pnl);
+                    if (realizedPnlUsdc === null) continue;
+                    // Sur /v2/positions?status=CLOSED, total_cost_usdc vaut 0 (ou un reliquat sur les pertes).
+                    const totalSize = parseFiniteNumber(item.total_size);
+                    const avgPrice = parseFiniteNumber(item.avg_price);
+                    const costUsdc =
+                        totalSize !== null && totalSize > 0 && avgPrice !== null && avgPrice > 0
+                            ? totalSize * avgPrice
+                            : undefined;
+                    const tokenId =
+                        typeof item.token_id === "string" && item.token_id.length > 0
+                            ? item.token_id
+                            : undefined;
                     samples.push({
                         realizedPnlUsdc,
-                        costUsdc: Number.isFinite(costUsdc) && costUsdc > 0 ? costUsdc : undefined,
+                        costUsdc,
                         closedAt,
+                        tokenId,
                     });
                 }
 
-                if (reachedCutoff || rows.length < CLOSED_POSITIONS_PAGE_LIMIT) {
+                if (
+                    reachedCutoff ||
+                    !page.hasMore ||
+                    !page.nextCursor ||
+                    page.nextCursor === cursor
+                ) {
                     break;
                 }
-                offset += rows.length;
+                cursor = page.nextCursor;
             }
             return samples;
         } catch {
             return null;
         }
+    }
+
+    private async fetchPolymarketRedeemableLossPositions(
+        userAddress: string,
+        cutoffMs: number
+    ): Promise<KeyedClosedTradeSample[] | null> {
+        const samples: KeyedClosedTradeSample[] = [];
+        try {
+            let scannedCount = 0;
+            let cursor: string | null = null;
+            while (
+                scannedCount < MAX_REDEEMABLE_SCAN_TO_FETCH &&
+                samples.length < MAX_CLOSED_POSITIONS_TO_FETCH
+            ) {
+                const pageLimit = Math.min(
+                    REDEEMABLE_PAGE_LIMIT,
+                    MAX_REDEEMABLE_SCAN_TO_FETCH - scannedCount
+                );
+                const page = await this.fetchPolymarketPositionsPage(
+                    userAddress,
+                    "REDEEMABLE",
+                    pageLimit,
+                    cursor
+                );
+                if (!page) {
+                    return scannedCount === 0 ? null : samples;
+                }
+                if (page.rows.length === 0) break;
+
+                scannedCount += page.rows.length;
+                let reachedCutoff = false;
+                for (const row of page.rows) {
+                    if (!row || typeof row !== "object") continue;
+                    const item = row as Record<string, unknown>;
+                    const currentPrice = parseFiniteNumber(item.current_price);
+                    // Sur /v2/positions?status=REDEEMABLE&sort_by=TIMESTAMP&sort_direction=DESC,
+                    // les positions à current_price > 0 sont placées avant le bloc current_price === 0 :
+                    // on ne déclenche donc reachedCutoff qu'une fois dans le bloc perdant (current_price === 0).
+                    if (item.redeemable !== true || currentPrice !== 0) continue;
+
+                    const closedAt = parseUnixTimestampMs(item.last_event_at);
+                    if (closedAt <= 0) continue;
+                    if (closedAt < cutoffMs) {
+                        reachedCutoff = true;
+                        continue;
+                    }
+                    const directTotalPnl = parseFiniteNumber(item.total_pnl);
+                    const realizedPart = parseFiniteNumber(item.realized_pnl);
+                    const unrealizedPart = parseFiniteNumber(item.unrealized_pnl);
+                    const resolvedPnlUsdc =
+                        directTotalPnl ??
+                        (realizedPart !== null && unrealizedPart !== null
+                            ? realizedPart + unrealizedPart
+                            : null);
+                    if (resolvedPnlUsdc === null || resolvedPnlUsdc >= 0) continue;
+
+                    const totalCost = parseFiniteNumber(item.total_cost_usdc);
+                    const totalSize = parseFiniteNumber(item.total_size);
+                    const avgPrice = parseFiniteNumber(item.avg_price);
+                    const costUsdc =
+                        totalCost !== null && totalCost > 0
+                            ? totalCost
+                            : totalSize !== null &&
+                                totalSize > 0 &&
+                                avgPrice !== null &&
+                                avgPrice > 0
+                              ? totalSize * avgPrice
+                              : undefined;
+                    const tokenId =
+                        typeof item.token_id === "string" && item.token_id.length > 0
+                            ? item.token_id
+                            : undefined;
+                    samples.push({
+                        realizedPnlUsdc: resolvedPnlUsdc,
+                        costUsdc,
+                        closedAt,
+                        tokenId,
+                    });
+                    if (samples.length >= MAX_CLOSED_POSITIONS_TO_FETCH) break;
+                }
+
+                if (
+                    reachedCutoff ||
+                    !page.hasMore ||
+                    !page.nextCursor ||
+                    page.nextCursor === cursor
+                ) {
+                    break;
+                }
+                cursor = page.nextCursor;
+            }
+            return samples;
+        } catch {
+            return null;
+        }
+    }
+
+    private async fetchPolymarketResolvedPositions(
+        userAddress: string,
+        cutoffMs: number
+    ): Promise<ClosedTradeSample[] | null> {
+        const [closedSamples, redeemableLosses] = await Promise.all([
+            this.fetchPolymarketClosedStatusPositions(userAddress, cutoffMs),
+            this.fetchPolymarketRedeemableLossPositions(userAddress, cutoffMs),
+        ]);
+        // Ne jamais scorer sur un jeu incomplet (pertes seules ou gains seuls) en cas d'erreur API.
+        if (closedSamples === null || redeemableLosses === null) {
+            return null;
+        }
+
+        const seenTokenIds = new Set<string>();
+        const merged: ClosedTradeSample[] = [];
+        for (const sample of [...closedSamples, ...redeemableLosses]) {
+            if (sample.tokenId) {
+                if (seenTokenIds.has(sample.tokenId)) continue;
+                seenTokenIds.add(sample.tokenId);
+            }
+            merged.push({
+                realizedPnlUsdc: sample.realizedPnlUsdc,
+                costUsdc: sample.costUsdc,
+                closedAt: sample.closedAt,
+            });
+        }
+        return merged
+            .sort((a, b) => b.closedAt - a.closedAt)
+            .slice(0, MAX_CLOSED_POSITIONS_TO_FETCH);
     }
 
     private async loadFallbackWhaleTrades(
