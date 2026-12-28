@@ -1,3 +1,36 @@
+## [1.3.3](https://github.com/Lotso-trading/api/compare/v1.3.2...v1.3.3) (2026-12-28)
+
+### ⚡ Performance Improvements
+
+* **metrics:** replace Pass 1 scan with Mongo aggregates & lazy marker hydration ([#8](https://github.com/Lotso-trading/api/issues/8)) ([c0612e3](https://github.com/Lotso-trading/api/commit/c0612e312bab80156659bd28c9b978bb19c08661))
+
+## [1.3.2](https://github.com/Lotso-trading/api/compare/v1.3.1...v1.3.2) (2026-12-28)
+
+### ⚡ Performance Improvements
+
+* **metrics:** skip idle background scans and backoff dirty refreshes ([#7](https://github.com/Lotso-trading/api/issues/7)) ([71d4937](https://github.com/Lotso-trading/api/commit/71d49374d291457c4575509482f8bd1f53a3cf96))
+
+## [1.3.1](https://github.com/Lotso-trading/api/compare/v1.3.0...v1.3.1) (2026-12-28)
+
+### 🐛 Bug Fixes
+
+* **security:** upgrade Debian OS packages and guard hetzner-infra dispatch ([1414a69](https://github.com/Lotso-trading/api/commit/1414a6973d28ddd05c07dd58b5cbb4615d9757ec))
+
+## [1.3.0](https://github.com/Lotso-trading/api/compare/v1.2.0...v1.3.0) (2026-12-20)
+
+### ✨ Features
+
+* **config:** implement heartbeat recording with dashboard notifications ([1ee46a7](https://github.com/Lotso-trading/api/commit/1ee46a7866c0de4b07b0870b1fd6cc1339b0472e))
+* **tests:** add comprehensive metrics streaming tests and update auth config ([1d86b0c](https://github.com/Lotso-trading/api/commit/1d86b0cda817291957da0123efa2f20a8555f9e3))
+* **test:** update tune-semiprod tests for new configuration parameters ([dfef26e](https://github.com/Lotso-trading/api/commit/dfef26e143193ea730fefb29fdaa1d2a6caa6db7))
+* **tune-semiprod:** add support for Wales targets in tuning options ([9ff829c](https://github.com/Lotso-trading/api/commit/9ff829c7dfbab05f8fc322234402fefd3528ec96))
+* **whale-trades:** add whale snapshots schema and related endpoints ([707515e](https://github.com/Lotso-trading/api/commit/707515e2a19c71ba3d72d267e6bec04bc3db0be5))
+
+### 📦 Dependencies
+
+* **deps:** update [@nestjs](https://github.com/nestjs) packages and mongoose to latest versions ([57fecdb](https://github.com/Lotso-trading/api/commit/57fecdb56235fbd2a44e543a571a0b775b49b127))
+* **deps:** update biome schema version to 2.6.11 ([cb61c8f](https://github.com/Lotso-trading/api/commit/cb61c8f455ab6b82b0c1919160c0b57c8e922378))
+
 ## [1.2.0](https://github.com/Lotso-trading/api/compare/v1.1.0...v1.2.0) (2026-12-11)
 
 ### ✨ Features

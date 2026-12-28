@@ -36,6 +36,8 @@ import {
 } from "../../common/utils/performance-history.util.ts";
 import {
     buildPerformanceDashboardsStreaming,
+    type MarketResolutionSnapshot,
+    type PrecomputedPass1Summary,
     type StreamPass1WhaleTradeDoc,
 } from "../../common/utils/performance-stream-builder.util.ts";
 import {
@@ -116,7 +118,7 @@ const MAX_ACTIVE_CUSTOM_QUERIES = 10;
 const ACTIVE_QUERY_IDLE_TTL_MS = 10 * 60 * 1_000;
 const MAX_COMPACT_SNAPSHOT_ENTRIES = 64;
 const IMMEDIATE_REFRESH_DEBOUNCE_MS = 250;
-const DIRTY_REFRESH_MAX_THROTTLE_MS = 15_000;
+const DIRTY_REFRESH_BACKOFF_MULTIPLIER = 4;
 const ALL_REJECTION_CATEGORIES_COUNT = 5;
 
 const LEGACY_CACHE_INVALIDATING_EVENTS = new Set([
@@ -229,7 +231,7 @@ function withOptionalSelect<T>(query: T, projection: Record<string, 0 | 1>): T {
     return query;
 }
 
-const STREAM_CURSOR_BATCH_SIZE = 2_000;
+const STREAM_CURSOR_BATCH_SIZE = 10_000;
 
 interface CloseableAsyncCursor<T> extends AsyncIterable<T> {
     close?: () => Promise<unknown>;
@@ -269,6 +271,25 @@ const WHALE_PASS1_PROJECTION: Record<string, 0 | 1> = {
     payoutPricePerShare: 1,
     currentMarketPrice: 1,
     resolvedAt: 1,
+};
+
+const WHALE_PASS2_SLIM_PROJECTION: Record<string, 0 | 1> = {
+    _id: 0,
+    detectedTradeId: 1,
+    targetAddress: 1,
+    conditionId: 1,
+    outcomeLabel: 1,
+    side: 1,
+    price: 1,
+    sizeShares: 1,
+    sizeUsdc: 1,
+    detectedAt: 1,
+    botAction: 1,
+    rejectionCategory: 1,
+    intendedOrderUsdc: 1,
+    intendedShares: 1,
+    intendedPrice: 1,
+    resolutionStatus: 1,
 };
 
 const WHALE_PASS2_PROJECTION: Record<string, 0 | 1> = {
@@ -336,6 +357,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
     private dirty = false;
     private dirtyRevision = 0;
     private lastRefreshCompletedAt = 0;
+    private lastRefreshDurationMs = 0;
     private destroyed = false;
 
     constructor(
@@ -392,6 +414,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
         if (this.refreshTimer === null) {
             this.refreshTimer = setInterval(() => {
+                if (!this.hasActiveDashboardViewer()) {
+                    return;
+                }
                 void this.triggerBackgroundRefresh("interval");
             }, this.cacheConfig.metricsRefreshIntervalMs);
             unrefTimer(this.refreshTimer);
@@ -441,6 +466,22 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
     private recordModeAccess(isDryRun: boolean): void {
         this.lastModeAccessAt.set(isDryRun, Date.now());
+    }
+
+    private hasActiveDashboardViewer(): boolean {
+        if (
+            typeof this.eventsGateway?.hasConnectedDashboards === "function" &&
+            this.eventsGateway.hasConnectedDashboards()
+        ) {
+            return true;
+        }
+        const now = Date.now();
+        for (const accessedAt of this.lastModeAccessAt.values()) {
+            if (now - accessedAt <= ACTIVE_QUERY_IDLE_TTL_MS) {
+                return true;
+            }
+        }
+        return false;
     }
 
     registerActiveDashboardQuery(query: PerformanceDashboardQueryParsed): void {
@@ -529,13 +570,18 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
         if (!this.cacheConfig.metricsRefreshEnabled || this.destroyed) {
             return;
         }
+        if (!this.hasActiveDashboardViewer()) {
+            return;
+        }
         if (this.dirtyRefreshTimer !== null) {
             return;
         }
 
-        const minIntervalMs = Math.min(
+        // Respecte l'intervalle configuré et applique un back-off proportionnel à la durée
+        // du dernier scan afin d'éviter de saturer l'event loop partagée avec le bot.
+        const minIntervalMs = Math.max(
             this.cacheConfig.metricsRefreshIntervalMs,
-            DIRTY_REFRESH_MAX_THROTTLE_MS
+            this.lastRefreshDurationMs * DIRTY_REFRESH_BACKOFF_MULTIPLIER
         );
         const elapsed =
             this.lastRefreshCompletedAt > 0
@@ -548,7 +594,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
         this.dirtyRefreshTimer = setTimeout(() => {
             this.dirtyRefreshTimer = null;
-            if (!this.destroyed && this.dirty) {
+            if (!this.destroyed && this.dirty && this.hasActiveDashboardViewer()) {
                 void this.triggerBackgroundRefresh("dirty-throttle");
             }
         }, delayMs);
@@ -743,7 +789,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
                 this.notifyDashboardCacheRefreshed({ ...meta, isDryRun });
             }
 
+            const refreshDurationMs = Date.now() - startedAt;
             this.lastRefreshCompletedAt = Date.now();
+            this.lastRefreshDurationMs = refreshDurationMs;
             if (this.dirtyRevision === cycleDirtyRev) {
                 this.dirty = false;
             }
@@ -1274,6 +1322,272 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
         };
     }
 
+    private async computePrecomputedPass1(
+        model: Model<WhaleTradeDocument>,
+        dryFilter: Record<string, unknown>
+    ): Promise<PrecomputedPass1Summary> {
+        interface AggResRow {
+            _id: { c?: string; o?: string };
+            status?: string;
+            payout?: number;
+            resolvedAt?: unknown;
+        }
+        interface AggLastBuyRow {
+            _id: { t?: string; c?: string; o?: string };
+            maxTs?: number;
+        }
+        interface AggPriceRow {
+            _id: { c?: string; o?: string };
+            p?: number;
+        }
+
+        const toMsLocal = (raw: unknown): number => {
+            if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+                return raw < 100_000_000_000 ? raw * 1000 : raw;
+            }
+            if (raw instanceof Date) return raw.getTime();
+            if (typeof raw === "string") {
+                const parsed = Date.parse(raw);
+                return Number.isFinite(parsed) ? parsed : 0;
+            }
+            return 0;
+        };
+
+        const [resRows, lastBuyRows, priceRows, replicatedDocs, oldestDocs] = await Promise.all([
+            model.aggregate<AggResRow>([
+                {
+                    $match: {
+                        ...dryFilter,
+                        conditionId: { $exists: true, $ne: "" },
+                        resolutionStatus: { $exists: true, $ne: "OPEN" },
+                    },
+                },
+                {
+                    $group: {
+                        _id: { c: "$conditionId", o: { $ifNull: ["$outcomeLabel", "Yes"] } },
+                        status: { $first: "$resolutionStatus" },
+                        payout: { $first: "$payoutPricePerShare" },
+                        resolvedAt: { $first: "$resolvedAt" },
+                    },
+                },
+            ]),
+            model.aggregate<AggLastBuyRow>([
+                {
+                    $match: {
+                        ...dryFilter,
+                        side: "BUY",
+                        conditionId: { $exists: true, $ne: "" },
+                        detectedAt: { $gt: 0 },
+                    },
+                },
+                {
+                    $group: {
+                        _id: {
+                            t: "$targetAddress",
+                            c: "$conditionId",
+                            o: { $ifNull: ["$outcomeLabel", "Yes"] },
+                        },
+                        maxTs: { $max: "$detectedAt" },
+                    },
+                },
+            ]),
+            model.aggregate<AggPriceRow>(
+                [
+                    {
+                        $match: {
+                            ...dryFilter,
+                            conditionId: { $exists: true, $ne: "" },
+                            $or: [
+                                { currentMarketPrice: { $gt: 0, $lt: 1 } },
+                                { price: { $gt: 0, $lt: 1 } },
+                            ],
+                        },
+                    },
+                    { $sort: { detectedAt: -1 } },
+                    {
+                        $group: {
+                            _id: { c: "$conditionId", o: { $ifNull: ["$outcomeLabel", "Yes"] } },
+                            p: {
+                                $first: {
+                                    $cond: [
+                                        {
+                                            $and: [
+                                                { $gt: ["$currentMarketPrice", 0] },
+                                                { $lt: ["$currentMarketPrice", 1] },
+                                            ],
+                                        },
+                                        "$currentMarketPrice",
+                                        "$price",
+                                    ],
+                                },
+                            },
+                        },
+                    },
+                ],
+                { allowDiskUse: true }
+            ),
+            withOptionalSelect(model.find({ ...dryFilter, botAction: "REPLICATED" }), {
+                _id: 0,
+                detectedTradeId: 1,
+            })
+                .lean()
+                .exec(),
+            withOptionalSelect(model.find({ ...dryFilter }), { _id: 0, detectedAt: 1 })
+                .sort({ detectedAt: 1 })
+                .limit(1)
+                .lean()
+                .exec(),
+        ]);
+
+        const resolutionByMarket = new Map<string, MarketResolutionSnapshot>();
+        for (const r of resRows) {
+            const c = r._id?.c?.trim().toLowerCase();
+            if (!c || !r.status || r.status === "OPEN") continue;
+            const o = (r._id?.o || "Yes").trim().toLowerCase();
+            const key = `${c}::${o}`;
+            if (resolutionByMarket.has(key)) continue;
+            const payout =
+                r.payout !== undefined && r.payout !== null
+                    ? Number(r.payout)
+                    : r.status === "RESOLVED_WIN"
+                      ? 1
+                      : r.status === "RESOLVED_LOSS"
+                        ? 0
+                        : 0.5;
+            resolutionByMarket.set(key, {
+                status: r.status as MarketResolutionSnapshot["status"],
+                payoutPricePerShare: payout,
+                resolvedAt: toMsLocal(r.resolvedAt),
+            });
+        }
+
+        const lastBuyTsByWhaleBucket = new Map<string, number>();
+        for (const r of lastBuyRows) {
+            const t = r._id?.t?.trim().toLowerCase();
+            const c = r._id?.c?.trim().toLowerCase();
+            const ts = toMsLocal(r.maxTs);
+            if (!t || !c || ts <= 0) continue;
+            const o = (r._id?.o || "Yes").trim().toLowerCase();
+            const key = `${t}::${c}::${o}`;
+            const prev = lastBuyTsByWhaleBucket.get(key) ?? 0;
+            if (ts > prev) lastBuyTsByWhaleBucket.set(key, ts);
+        }
+
+        const currentPriceByMarket = new Map<string, number>();
+        for (const r of priceRows) {
+            const c = r._id?.c?.trim().toLowerCase();
+            const price = Number(r.p ?? 0);
+            if (!c || !(price > 0 && price < 1)) continue;
+            const o = (r._id?.o || "Yes").trim().toLowerCase();
+            currentPriceByMarket.set(`${c}::${o}`, price);
+        }
+
+        const replicatedDetectedIds = new Set<string>();
+        for (const d of replicatedDocs) {
+            const id = (d as { detectedTradeId?: string }).detectedTradeId;
+            if (id) replicatedDetectedIds.add(id);
+        }
+
+        const oldestTs = toMsLocal(
+            (oldestDocs[0] as { detectedAt?: unknown } | undefined)?.detectedAt
+        );
+
+        return {
+            earliestEventTs: oldestTs,
+            replicatedDetectedIds,
+            resolutionByMarket,
+            currentPriceByMarket,
+            lastBuyTsByWhaleBucket,
+        };
+    }
+
+    private async hydrateWhaleMarkerDetails(
+        model: Model<WhaleTradeDocument>,
+        snapshots: Map<string, PerformanceDashboardResponse>
+    ): Promise<void> {
+        const ids = new Set<string>();
+        const extractId = (key: string, kind: string): string | null => {
+            if (!key.startsWith("wt_")) return null;
+            const suffix = `_${kind}`;
+            if (!key.endsWith(suffix)) return null;
+            const id = key.slice(3, key.length - suffix.length);
+            return id || null;
+        };
+
+        for (const snap of snapshots.values()) {
+            for (const marker of snap.markers) {
+                if (marker.kind === "REJECTED" || marker.kind === "WHALE_ONLY") {
+                    const id = extractId(marker.key, marker.kind);
+                    if (id) ids.add(id);
+                }
+            }
+        }
+        if (ids.size === 0) return;
+
+        const docs = await withOptionalSelect(
+            model.find({ detectedTradeId: { $in: Array.from(ids) } }),
+            {
+                _id: 0,
+                detectedTradeId: 1,
+                conditionId: 1,
+                marketQuestion: 1,
+                eventTitle: 1,
+                groupItemTitle: 1,
+                outcomeLabel: 1,
+                rejectionReason: 1,
+            }
+        )
+            .lean()
+            .exec();
+
+        const byId = new Map<
+            string,
+            {
+                conditionId?: string;
+                marketQuestion?: string;
+                eventTitle?: string;
+                groupItemTitle?: string;
+                outcomeLabel?: string;
+                rejectionReason?: string;
+            }
+        >();
+        for (const raw of docs) {
+            const d = raw as {
+                detectedTradeId?: string;
+                conditionId?: string;
+                marketQuestion?: string;
+                eventTitle?: string;
+                groupItemTitle?: string;
+                outcomeLabel?: string;
+                rejectionReason?: string;
+            };
+            if (!d.detectedTradeId) continue;
+            if (this.metadataService) {
+                this.metadataService.applyCachedMetadata([d as PositionMetadataFields]);
+            }
+            byId.set(d.detectedTradeId, d);
+        }
+
+        for (const snap of snapshots.values()) {
+            for (const marker of snap.markers) {
+                if (marker.kind !== "REJECTED" && marker.kind !== "WHALE_ONLY") continue;
+                const id = extractId(marker.key, marker.kind);
+                if (!id) continue;
+                const detail = byId.get(id);
+                if (!detail) continue;
+                const m = marker as typeof marker & {
+                    groupItemTitle?: string;
+                    eventTitle?: string;
+                };
+                if (detail.marketQuestion) m.marketQuestion = detail.marketQuestion;
+                if (detail.outcomeLabel) m.outcomeLabel = detail.outcomeLabel;
+                if (detail.groupItemTitle) m.groupItemTitle = detail.groupItemTitle;
+                if (detail.eventTitle) m.eventTitle = detail.eventTitle;
+                if (detail.rejectionReason) m.rejectionReason = detail.rejectionReason;
+            }
+        }
+    }
+
     private async computePerformanceDashboardsStreaming(
         isDryRun: boolean,
         queries: readonly PerformanceDashboardQueryParsed[]
@@ -1283,7 +1597,16 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
             throw new Error("whaleTradeModel indisponible pour le streaming");
         }
         const dryFilter = buildDryRunFilter(isDryRun);
-        const shared = await this.loadSharedPerformanceInputs(isDryRun);
+        const useAggPass1 = typeof model.aggregate === "function";
+        const tStart = Date.now();
+
+        const [shared, precomputedPass1] = await Promise.all([
+            this.loadSharedPerformanceInputs(isDryRun),
+            useAggPass1
+                ? this.computePrecomputedPass1(model, dryFilter)
+                : Promise.resolve(undefined),
+        ]);
+        const pass1DoneAt = Date.now();
 
         const result = await buildPerformanceDashboardsStreaming({
             targets: shared.targets,
@@ -1293,6 +1616,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
             openPositions: shared.openPositions,
             initialCapital: shared.initialCapital,
             riskConfig: shared.riskConfig,
+            precomputedPass1,
             queries: queries.map((query) => ({
                 key: buildPerformanceDashboardCacheKey(isDryRun, query),
                 query,
@@ -1318,7 +1642,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
                 iterateLeanCursor<TimelineWhaleTradeDoc>(() => {
                     const q = withOptionalSelect(
                         model.find({ ...dryFilter }),
-                        WHALE_PASS2_PROJECTION
+                        useAggPass1 ? WHALE_PASS2_SLIM_PROJECTION : WHALE_PASS2_PROJECTION
                     )
                         .sort({ detectedAt: 1 })
                         .lean() as unknown as {
@@ -1329,6 +1653,15 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
                     return q.cursor({ batchSize: STREAM_CURSOR_BATCH_SIZE });
                 }),
         });
+        const pass2DoneAt = Date.now();
+
+        if (useAggPass1) {
+            await this.hydrateWhaleMarkerDetails(model, result.snapshots);
+        }
+        const hydrateDoneAt = Date.now();
+        console.log(
+            `[MetricsService] Stream refresh: pass1=${pass1DoneAt - tStart}ms pass2=${pass2DoneAt - pass1DoneAt}ms hydrate=${hydrateDoneAt - pass2DoneAt}ms points=${result.totalRawPoints}`
+        );
 
         return result;
     }

@@ -81,10 +81,18 @@ function makeWhaleBucketKey(
     return `${targetAddress.trim().toLowerCase()}::${makeMarketOutcomeKey(conditionId, outcomeLabel)}`;
 }
 
-interface MarketResolutionSnapshot {
+export interface MarketResolutionSnapshot {
     status: WhaleTradeResolutionStatus;
     payoutPricePerShare: number;
     resolvedAt?: number;
+}
+
+export interface PrecomputedPass1Summary {
+    earliestEventTs: number;
+    replicatedDetectedIds: Set<string>;
+    resolutionByMarket: Map<string, MarketResolutionSnapshot>;
+    currentPriceByMarket: Map<string, number>;
+    lastBuyTsByWhaleBucket: Map<string, number>;
 }
 
 interface NumericWhaleBucket {
@@ -395,6 +403,7 @@ interface StreamMarkerCandidateInput {
     costUsdc?: number;
     shares?: number;
     targetAddress?: string;
+    targetAddressLower?: string;
     targetAlias?: string;
     marketQuestion?: string;
     outcomeLabel?: string;
@@ -424,6 +433,7 @@ interface StreamEventPayload {
         | "REJECTION_OUTCOME"
         | "LIVE_VALUATION";
     targetAddress?: string;
+    targetAddressLower?: string;
     targetAlias?: string;
     side?: "BUY" | "SELL";
     botPnlDeltaUsdc?: number;
@@ -486,7 +496,14 @@ class StreamingDashboardAccumulator {
     private readonly initialCapital: number;
 
     private readonly seriesCompressor: OnlineSeriesCompressor;
-    private lastBeforeWindow: PerformanceSeriesPoint | null = null;
+    private hasLastBeforeWindow = false;
+    private lastBeforeBotPnl = 0;
+    private lastBeforeBotInvested = 0;
+    private lastBeforeWhalePnl = 0;
+    private lastBeforeWhaleInvested = 0;
+    private lastBeforeCounterfactualPnl = 0;
+    private lastBeforeRejStaked = 0;
+    private lastBeforePortfolioValue = 0;
     private totalRawPointsInScope = 0;
 
     private runningBotPnlFiltered = 0;
@@ -502,9 +519,18 @@ class StreamingDashboardAccumulator {
     private readonly missedGainsTop: BoundedTopList<PerformanceHighlightMarker>;
     private readonly avoidedLossesTop: BoundedTopList<PerformanceHighlightMarker>;
     private readonly replicatedTop: BoundedTopList<PerformanceHighlightMarker>;
-    private readonly replicatedRecent: RingBuffer<PerformanceHighlightMarker>;
-    private readonly whaleOnlyRecent: RingBuffer<PerformanceHighlightMarker>;
-    private readonly visibleRecent: RingBuffer<PerformanceHighlightMarker>;
+    private readonly replicatedRecent: RingBuffer<{
+        build: (series: PerformanceSeriesPoint) => PerformanceHighlightMarker;
+        series: PerformanceSeriesPoint;
+    }>;
+    private readonly whaleOnlyRecent: RingBuffer<{
+        build: (series: PerformanceSeriesPoint) => PerformanceHighlightMarker;
+        series: PerformanceSeriesPoint;
+    }>;
+    private readonly visibleRecent: RingBuffer<{
+        build: (series: PerformanceSeriesPoint) => PerformanceHighlightMarker;
+        series: PerformanceSeriesPoint;
+    }>;
 
     constructor(
         query: PerformanceDashboardQueryParsed,
@@ -626,10 +652,9 @@ class StreamingDashboardAccumulator {
         }
 
         // 2. Filtrage cible
+        const evTargetLower = ev.targetAddressLower ?? ev.targetAddress?.toLowerCase();
         const matchesSelectedTarget =
-            this.isAllTargets ||
-            !ev.targetAddress ||
-            ev.targetAddress.toLowerCase() === this.normTarget;
+            this.isAllTargets || !evTargetLower || evTargetLower === this.normTarget;
         if (!matchesSelectedTarget) return;
 
         if (inTimeWindow) {
@@ -678,29 +703,52 @@ class StreamingDashboardAccumulator {
             }
         }
 
-        let botPnl: number;
-        let botInvested: number;
-        let whalePnl: number;
-        let whaleInvested: number;
+        if (ev.timestamp > this.nowMs) {
+            return;
+        }
+
+        let botPnlRaw: number;
+        let botInvestedRaw: number;
+        let whalePnlRaw: number;
+        let whaleInvestedRaw: number;
 
         if (!this.isAllTargets) {
-            if (ev.targetAddress?.toLowerCase() === this.normTarget) {
+            if (evTargetLower === this.normTarget) {
                 this.runningBotPnlFiltered += Number(ev.botPnlDeltaUsdc || 0);
                 this.runningBotInvestedFiltered += Number(ev.botInvestedDeltaUsdc || 0);
                 this.runningWhalePnlFiltered += Number(ev.whalePnlDeltaUsdc || 0);
                 this.runningWhaleInvestedFiltered += Number(ev.whaleInvestedDeltaUsdc || 0);
             }
-            botPnl = round2(this.runningBotPnlFiltered);
-            botInvested = round2(this.runningBotInvestedFiltered);
-            whalePnl = round2(this.runningWhalePnlFiltered);
-            whaleInvested = round2(this.runningWhaleInvestedFiltered);
+            botPnlRaw = this.runningBotPnlFiltered;
+            botInvestedRaw = this.runningBotInvestedFiltered;
+            whalePnlRaw = this.runningWhalePnlFiltered;
+            whaleInvestedRaw = this.runningWhaleInvestedFiltered;
         } else {
-            botPnl = round2(ev.myCumulativePnlUsdc);
-            botInvested = round2(ev.botCumulativeInvestedUsdc);
-            whalePnl = round2(ev.whaleCumulativePnlUsdc);
-            whaleInvested = round2(ev.whaleCumulativeInvestedUsdc);
+            botPnlRaw = ev.myCumulativePnlUsdc;
+            botInvestedRaw = ev.botCumulativeInvestedUsdc;
+            whalePnlRaw = ev.whaleCumulativePnlUsdc;
+            whaleInvestedRaw = ev.whaleCumulativeInvestedUsdc;
         }
 
+        // Chemin rapide zéro-allocation pour les points antérieurs à la fenêtre
+        if (ev.timestamp < this.cutoffMs) {
+            this.hasLastBeforeWindow = true;
+            this.lastBeforeBotPnl = botPnlRaw;
+            this.lastBeforeBotInvested = botInvestedRaw;
+            this.lastBeforeWhalePnl = whalePnlRaw;
+            this.lastBeforeWhaleInvested = whaleInvestedRaw;
+            this.lastBeforeCounterfactualPnl = botPnlRaw + this.runningRejPnlDelta;
+            this.lastBeforeRejStaked = this.runningRejStaked;
+            this.lastBeforePortfolioValue = this.isAllTargets
+                ? ev.portfolioValueUsdc
+                : Math.max(0, this.initialCapital + botPnlRaw);
+            return;
+        }
+
+        const botPnl = this.isAllTargets ? botPnlRaw : round2(botPnlRaw);
+        const botInvested = this.isAllTargets ? botInvestedRaw : round2(botInvestedRaw);
+        const whalePnl = this.isAllTargets ? whalePnlRaw : round2(whalePnlRaw);
+        const whaleInvested = this.isAllTargets ? whaleInvestedRaw : round2(whaleInvestedRaw);
         const counterfactualPnl = round2(botPnl + this.runningRejPnlDelta);
         const botRoi = calcRoiPercent(botPnl, botInvested);
         const counterfactualRoi = calcRoiPercent(
@@ -724,17 +772,10 @@ class StreamingDashboardAccumulator {
             botCumulativeInvestedUsdc: botInvested,
         };
 
-        if (ev.timestamp < this.cutoffMs) {
-            this.lastBeforeWindow = seriesPt;
-            return;
-        }
-        if (ev.timestamp > this.nowMs) {
-            return;
-        }
-
         this.seriesCompressor.push(seriesPt);
 
-        // 3. Sélection en ligne O(maxMarkers) des marqueurs clés
+        // 3. Sélection paresseuse O(maxMarkers) des marqueurs clés (buildMarker appelé
+        // seulement pour les gagnants Top-K ou dans finalize() pour les RingBuffers)
         if (
             this.maxMarkers > 0 &&
             ev.buildMarker &&
@@ -759,19 +800,47 @@ class StreamingDashboardAccumulator {
             const wantsRepTop =
                 ev.eventKind === "REPLICATED" && this.replicatedTop.canAccept(ev.costUsdc ?? 0);
 
-            const marker = ev.buildMarker(seriesPt);
-            if (wantsMissed) this.missedGainsTop.insert(marker);
-            if (wantsAvoided) this.avoidedLossesTop.insert(marker);
-            if (wantsRepTop) this.replicatedTop.insert(marker);
-            if (ev.eventKind === "REPLICATED") this.replicatedRecent.push(marker);
-            if (ev.eventKind === "WHALE_ONLY") this.whaleOnlyRecent.push(marker);
-            this.visibleRecent.push(marker);
+            if (wantsMissed || wantsAvoided || wantsRepTop) {
+                const marker = ev.buildMarker(seriesPt);
+                if (wantsMissed) this.missedGainsTop.insert(marker);
+                if (wantsAvoided) this.avoidedLossesTop.insert(marker);
+                if (wantsRepTop) this.replicatedTop.insert(marker);
+            }
+
+            const lazyEntry = { build: ev.buildMarker, series: seriesPt };
+            if (ev.eventKind === "REPLICATED") this.replicatedRecent.push(lazyEntry);
+            if (ev.eventKind === "WHALE_ONLY") this.whaleOnlyRecent.push(lazyEntry);
+            this.visibleRecent.push(lazyEntry);
         }
     }
 
     finalize(): PerformanceDashboardResponse {
+        let lastBeforeWindow: PerformanceSeriesPoint | null = null;
+        if (this.hasLastBeforeWindow) {
+            const botPnl = round2(this.lastBeforeBotPnl);
+            const botInvested = round2(this.lastBeforeBotInvested);
+            const whalePnl = round2(this.lastBeforeWhalePnl);
+            const whaleInvested = round2(this.lastBeforeWhaleInvested);
+            const counterfactualPnl = round2(this.lastBeforeCounterfactualPnl);
+            lastBeforeWindow = {
+                timestamp: this.cutoffMs,
+                botPnlUsdc: botPnl,
+                counterfactualPnlUsdc: counterfactualPnl,
+                whalePnlUsdc: whalePnl,
+                portfolioValueUsdc: round2(this.lastBeforePortfolioValue),
+                botRoiPercent: calcRoiPercent(botPnl, botInvested),
+                counterfactualRoiPercent: calcRoiPercent(
+                    counterfactualPnl,
+                    botInvested + this.lastBeforeRejStaked
+                ),
+                whaleRoiPercent: calcRoiPercent(whalePnl, whaleInvested),
+                whaleCumulativeInvestedUsdc: whaleInvested,
+                botCumulativeInvestedUsdc: botInvested,
+            };
+        }
+
         const downsampledSeries = this.seriesCompressor.finalize(
-            this.lastBeforeWindow,
+            lastBeforeWindow,
             this.initialCapital
         );
 
@@ -786,14 +855,31 @@ class StreamingDashboardAccumulator {
                 }
             }
         };
+        const addLazy = (
+            list: readonly {
+                build: (series: PerformanceSeriesPoint) => PerformanceHighlightMarker;
+                series: PerformanceSeriesPoint;
+            }[],
+            limit: number
+        ) => {
+            let added = 0;
+            for (const entry of list) {
+                if (picked.size >= this.maxMarkers || added >= limit) break;
+                const item = entry.build(entry.series);
+                if (!picked.has(item.key)) {
+                    picked.set(item.key, item);
+                    added++;
+                }
+            }
+        };
 
         if (this.maxMarkers > 0) {
             add(this.missedGainsTop.getItems(), this.quota);
             add(this.avoidedLossesTop.getItems(), this.quota);
             add(this.replicatedTop.getItems(), this.topRepCap);
-            add(this.replicatedRecent.toReversedArray(), this.quota);
-            add(this.whaleOnlyRecent.toReversedArray(), this.whaleOnlyCap);
-            add(this.visibleRecent.toReversedArray(), this.maxMarkers);
+            addLazy(this.replicatedRecent.toReversedArray(), this.quota);
+            addLazy(this.whaleOnlyRecent.toReversedArray(), this.whaleOnlyCap);
+            addLazy(this.visibleRecent.toReversedArray(), this.maxMarkers);
         }
 
         const highlightMarkers = Array.from(picked.values()).sort(
@@ -975,6 +1061,7 @@ export async function buildPerformanceDashboardsStreaming(params: {
     openPositions: readonly TimelinePositionDoc[];
     openPass1WhaleCursor: () => AsyncIterable<StreamPass1WhaleTradeDoc>;
     openPass2WhaleCursor: () => AsyncIterable<TimelineWhaleTradeDoc>;
+    precomputedPass1?: PrecomputedPass1Summary;
     enrichMarkerMetadata?: (item: {
         conditionId?: string;
         marketQuestion?: string;
@@ -1052,42 +1139,68 @@ export async function buildPerformanceDashboardsStreaming(params: {
     }
     sortedLegacyRejected.sort((a, b) => a.timestamp - b.timestamp);
 
-    // Passe 1 streaming (projection minimale) : résolutions, prix live, lastBuyTs, minTs, liens REPLICATED
-    const lastBuyTsByWhaleBucket = new Map<string, number>();
-    const replicatedDetectedIds = new Set<string>();
-    for await (const wt of params.openPass1WhaleCursor()) {
-        const ts = toMs(wt.detectedAt);
-        if (ts > 0 && ts < earliestEventTs) earliestEventTs = ts;
-        if (wt.botAction === "REPLICATED" && wt.detectedTradeId) {
-            replicatedDetectedIds.add(wt.detectedTradeId);
+    // Passe 1 streaming (projection minimale) OU résumé pré-calculé par MongoDB aggregate
+    let lastBuyTsByWhaleBucket: Map<string, number>;
+    let replicatedDetectedIds: Set<string>;
+
+    if (params.precomputedPass1) {
+        const p1 = params.precomputedPass1;
+        if (p1.earliestEventTs > 0 && p1.earliestEventTs < earliestEventTs) {
+            earliestEventTs = p1.earliestEventTs;
         }
-        if (wt.conditionId) {
-            const mKey = makeMarketOutcomeKey(wt.conditionId, wt.outcomeLabel);
-            if (wt.resolutionStatus && wt.resolutionStatus !== "OPEN") {
-                if (!resolutionByMarket.has(mKey)) {
-                    const payout =
-                        wt.payoutPricePerShare !== undefined
-                            ? Number(wt.payoutPricePerShare)
-                            : wt.resolutionStatus === "RESOLVED_WIN"
-                              ? 1
-                              : wt.resolutionStatus === "RESOLVED_LOSS"
-                                ? 0
-                                : 0.5;
-                    resolutionByMarket.set(mKey, {
-                        status: wt.resolutionStatus,
-                        payoutPricePerShare: payout,
-                        resolvedAt: toMs(wt.resolvedAt),
-                    });
+        replicatedDetectedIds = p1.replicatedDetectedIds;
+        lastBuyTsByWhaleBucket = p1.lastBuyTsByWhaleBucket;
+        for (const [mKey, snap] of p1.resolutionByMarket.entries()) {
+            if (!resolutionByMarket.has(mKey)) {
+                resolutionByMarket.set(mKey, snap);
+            }
+        }
+        for (const [mKey, price] of p1.currentPriceByMarket.entries()) {
+            if (price > 0 && price < 1) {
+                currentPriceByMarket.set(mKey, price);
+            }
+        }
+    } else {
+        lastBuyTsByWhaleBucket = new Map<string, number>();
+        replicatedDetectedIds = new Set<string>();
+        for await (const wt of params.openPass1WhaleCursor()) {
+            const ts = toMs(wt.detectedAt);
+            if (ts > 0 && ts < earliestEventTs) earliestEventTs = ts;
+            if (wt.botAction === "REPLICATED" && wt.detectedTradeId) {
+                replicatedDetectedIds.add(wt.detectedTradeId);
+            }
+            if (wt.conditionId) {
+                const mKey = makeMarketOutcomeKey(wt.conditionId, wt.outcomeLabel);
+                if (wt.resolutionStatus && wt.resolutionStatus !== "OPEN") {
+                    if (!resolutionByMarket.has(mKey)) {
+                        const payout =
+                            wt.payoutPricePerShare !== undefined
+                                ? Number(wt.payoutPricePerShare)
+                                : wt.resolutionStatus === "RESOLVED_WIN"
+                                  ? 1
+                                  : wt.resolutionStatus === "RESOLVED_LOSS"
+                                    ? 0
+                                    : 0.5;
+                        resolutionByMarket.set(mKey, {
+                            status: wt.resolutionStatus,
+                            payoutPricePerShare: payout,
+                            resolvedAt: toMs(wt.resolvedAt),
+                        });
+                    }
                 }
-            }
-            const curPrice = Number(wt.currentMarketPrice ?? wt.price ?? 0);
-            if (curPrice > 0 && curPrice < 1) {
-                currentPriceByMarket.set(mKey, curPrice);
-            }
-            if (wt.side === "BUY" && ts > 0) {
-                const bKey = makeWhaleBucketKey(wt.targetAddress, wt.conditionId, wt.outcomeLabel);
-                const prev = lastBuyTsByWhaleBucket.get(bKey) ?? 0;
-                if (ts > prev) lastBuyTsByWhaleBucket.set(bKey, ts);
+                const curPrice = Number(wt.currentMarketPrice ?? wt.price ?? 0);
+                if (curPrice > 0 && curPrice < 1) {
+                    currentPriceByMarket.set(mKey, curPrice);
+                }
+                if (wt.side === "BUY" && ts > 0) {
+                    const bKey = makeWhaleBucketKey(
+                        wt.targetAddress,
+                        wt.conditionId,
+                        wt.outcomeLabel
+                    );
+                    const prev = lastBuyTsByWhaleBucket.get(bKey) ?? 0;
+                    if (ts > prev) lastBuyTsByWhaleBucket.set(bKey, ts);
+                }
             }
         }
     }
@@ -1144,6 +1257,9 @@ export async function buildPerformanceDashboardsStreaming(params: {
 
     const emitToAll = (ev: StreamEventPayload) => {
         totalRawPoints++;
+        if (ev.targetAddress && ev.targetAddressLower === undefined) {
+            ev.targetAddressLower = ev.targetAddress.toLowerCase();
+        }
         for (let i = 0; i < accumulators.length; i++) {
             accumulators[i]?.acc.push(ev);
         }

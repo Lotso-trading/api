@@ -438,3 +438,76 @@ Deno.test("buildPerformanceDashboardsStreaming - résout le PnL baleine avec cas
     assertEquals(snap.whaleBreakdown[0]?.whalePnlUsdc, 50);
     assertEquals(snap.series[snap.series.length - 1]?.whalePnlUsdc, 50);
 });
+
+Deno.test("buildPerformanceDashboardsStreaming - precomputedPass1 saute openPass1WhaleCursor et enrichMarkerMetadata reste paresseux", async () => {
+    const nowMs = Date.UTC(2026, 11, 20, 14, 0, 0);
+    const whaleTrades: TimelineWhaleTradeDoc[] = Array.from({ length: 120 }, (_, i) => ({
+        detectedTradeId: `wt-lazy-${i}`,
+        targetAddress: "0xWhaleA",
+        conditionId: `cond-${i}`,
+        marketQuestion: `Q${i}`,
+        outcomeLabel: "Yes",
+        side: "BUY" as const,
+        price: 0.5,
+        sizeShares: 10,
+        sizeUsdc: 5,
+        detectedAt: nowMs - (120 - i) * 60_000,
+        botAction: "REJECTED" as const,
+        rejectionCategory: "SLIPPAGE" as const,
+        intendedOrderUsdc: 5,
+        intendedShares: 10,
+        resolutionStatus: "OPEN" as const,
+    }));
+
+    let pass1Calls = 0;
+    let enrichCalls = 0;
+    const lastBuyTsByWhaleBucket = new Map<string, number>();
+    for (const wt of whaleTrades) {
+        lastBuyTsByWhaleBucket.set(
+            `${wt.targetAddress.toLowerCase()}::${wt.conditionId.toLowerCase()}::yes`,
+            wt.detectedAt
+        );
+    }
+
+    const res = await buildPerformanceDashboardsStreaming({
+        targets: [{ address: "0xWhaleA", alias: "Alpha" }],
+        filledTrades: [],
+        legacyRejectedTrades: [],
+        closedPositions: [],
+        openPositions: [],
+        initialCapital: 100,
+        nowMs,
+        precomputedPass1: {
+            earliestEventTs: nowMs - 120 * 60_000,
+            replicatedDetectedIds: new Set<string>(),
+            resolutionByMarket: new Map(),
+            currentPriceByMarket: new Map(),
+            lastBuyTsByWhaleBucket,
+        },
+        enrichMarkerMetadata: () => {
+            enrichCalls++;
+        },
+        queries: [
+            {
+                key: "1h",
+                query: { period: "1H", targetAddress: "ALL", maxPoints: 200, maxMarkers: 12 },
+            },
+            {
+                key: "all",
+                query: { period: "ALL", targetAddress: "ALL", maxPoints: 200, maxMarkers: 12 },
+            },
+        ],
+        openPass1WhaleCursor: () => {
+            pass1Calls++;
+            return toAsyncIterable<StreamPass1WhaleTradeDoc>([]);
+        },
+        openPass2WhaleCursor: () => toAsyncIterable(whaleTrades),
+    });
+
+    assertEquals(pass1Calls, 0);
+    // 120 events x 2 accumulators = 240 potentiels appels ; avec matérialisation paresseuse, très largement inférieur
+    assertEquals(enrichCalls <= 48, true);
+    assertEquals(res.snapshots.get("1h")?.markers.length, 12);
+    assertEquals(res.snapshots.get("all")?.markers.length, 12);
+    assertEquals(res.totalRawPoints, 121);
+});
