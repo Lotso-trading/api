@@ -6,11 +6,16 @@ import {
     type UpdateTargetInput,
     UpdateTargetInputSchema,
 } from "@lotso-trading/shared";
-import { Body, Controller, Delete, Get, Optional, Param, Patch, Post } from "@nestjs/common";
+import { Body, Controller, Delete, Get, Optional, Param, Patch, Post, Query } from "@nestjs/common";
 import { z } from "zod";
 import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
+import {
+    type TargetsPeriodStatsQuery,
+    TargetsPeriodStatsQuerySchema,
+    type TargetsPeriodStatsResponse,
+} from "../../common/utils/targets-period-stats.util.ts";
 import { TargetsService } from "./targets.service.ts";
 import { WhaleScoringService } from "./whale-scoring.service.ts";
 
@@ -83,6 +88,15 @@ export class TargetsController {
     @Post(":id/reset-circuit-breaker")
     async resetCircuitBreaker(@Param("id", ParseObjectIdPipe) id: string): Promise<TargetTrader> {
         return await this.targetsService.resetCircuitBreaker(id);
+    }
+
+    @Public()
+    @Get("period-stats")
+    async getPeriodStats(
+        @Query(new ZodValidationPipe(TargetsPeriodStatsQuerySchema))
+        query: TargetsPeriodStatsQuery
+    ): Promise<TargetsPeriodStatsResponse> {
+        return await this.targetsService.getPeriodStats(query);
     }
 
     @Public()

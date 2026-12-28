@@ -3,7 +3,6 @@ import {
     type PerformanceDashboardQueryParsed,
     type PerformanceDashboardResponse,
     type PerformanceWindow,
-    type PeriodGranularity,
     type PeriodSummaryItem,
     type PeriodSummaryQueryParsed,
     type PeriodSummaryResponse,
@@ -39,6 +38,11 @@ import {
     buildPerformanceDashboardsStreaming,
     type StreamPass1WhaleTradeDoc,
 } from "../../common/utils/performance-stream-builder.util.ts";
+import {
+    formatPeriodBucket,
+    GRANULARITY_DATE_FORMAT,
+    resolveSafeTimeZone,
+} from "../../common/utils/period-bucket.util.ts";
 import {
     buildTimestampMsExpr,
     CLOSED_POSITION_STATS_ACCUMULATORS,
@@ -78,96 +82,6 @@ export interface GlobalMetrics {
     activeTargetsCount: number;
     consecutiveWins: number;
     consecutiveLosses: number;
-}
-
-const GRANULARITY_DATE_FORMAT: Record<PeriodGranularity, string> = {
-    day: "%Y-%m-%d",
-    week: "%G-W%V",
-    month: "%Y-%m",
-    year: "%Y",
-};
-
-function resolveSafeTimeZone(rawTz?: string): string {
-    const candidate = rawTz?.trim() || "UTC";
-    try {
-        new Intl.DateTimeFormat("fr-FR", { timeZone: candidate });
-        return candidate;
-    } catch {
-        return "UTC";
-    }
-}
-
-function getIsoWeekDateRange(isoYear: number, isoWeek: number): { start: Date; end: Date } {
-    const jan4 = new Date(Date.UTC(isoYear, 0, 4));
-    const jan4Day = jan4.getUTCDay() || 7;
-    const week1Monday = new Date(jan4.getTime() - (jan4Day - 1) * 86_400_000);
-    const start = new Date(week1Monday.getTime() + (isoWeek - 1) * 7 * 86_400_000);
-    const end = new Date(start.getTime() + 6 * 86_400_000 + 86_399_999);
-    return { start, end };
-}
-
-function formatPeriodBucket(
-    periodKey: string,
-    granularity: PeriodGranularity
-): { periodLabel: string; startTimestamp: number; endTimestamp: number } {
-    if (granularity === "day") {
-        const [y, m, d] = periodKey.split("-").map(Number);
-        const start = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1, 0, 0, 0, 0));
-        const end = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1, 23, 59, 59, 999));
-        const label = start.toLocaleDateString("fr-FR", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-            timeZone: "UTC",
-        });
-        return { periodLabel: label, startTimestamp: start.getTime(), endTimestamp: end.getTime() };
-    }
-
-    if (granularity === "week") {
-        const match = /^(\d{4})-W(\d{2})$/.exec(periodKey);
-        if (match) {
-            const year = Number(match[1]);
-            const week = Number(match[2]);
-            const { start, end } = getIsoWeekDateRange(year, week);
-            const startStr = start.toLocaleDateString("fr-FR", {
-                day: "numeric",
-                month: "short",
-                timeZone: "UTC",
-            });
-            const endStr = end.toLocaleDateString("fr-FR", {
-                day: "numeric",
-                month: "short",
-                timeZone: "UTC",
-            });
-            return {
-                periodLabel: `S${String(week).padStart(2, "0")} ${year} (${startStr} – ${endStr})`,
-                startTimestamp: start.getTime(),
-                endTimestamp: end.getTime(),
-            };
-        }
-    }
-
-    if (granularity === "month") {
-        const [y, m] = periodKey.split("-").map(Number);
-        const start = new Date(Date.UTC(y || 1970, (m || 1) - 1, 1, 0, 0, 0, 0));
-        const end = new Date(Date.UTC(y || 1970, m || 1, 0, 23, 59, 59, 999));
-        const rawLabel = start.toLocaleDateString("fr-FR", {
-            month: "long",
-            year: "numeric",
-            timeZone: "UTC",
-        });
-        const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
-        return { periodLabel: label, startTimestamp: start.getTime(), endTimestamp: end.getTime() };
-    }
-
-    const year = Number(periodKey) || 1970;
-    const start = new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
-    const end = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
-    return {
-        periodLabel: String(year),
-        startTimestamp: start.getTime(),
-        endTimestamp: end.getTime(),
-    };
 }
 
 interface PeriodPositionAggRow extends RawClosedStatsDoc {

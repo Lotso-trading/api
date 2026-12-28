@@ -35,10 +35,32 @@ import {
     resolveEffectiveDryRun,
 } from "../../common/utils/execution-mode.util.ts";
 import { normalizePemString } from "../../common/utils/jwt.util.ts";
-import { CLOSED_LOSS_EXPR, CLOSED_WIN_EXPR } from "../../common/utils/position-stats.util.ts";
+import {
+    formatDateAsPeriodKey,
+    formatPeriodBucket,
+    GRANULARITY_DATE_FORMAT,
+    isValidPeriodKeyForGranularity,
+    resolveSafeTimeZone,
+} from "../../common/utils/period-bucket.util.ts";
+import {
+    buildTimestampMsExpr,
+    CLOSED_LOSS_EXPR,
+    CLOSED_POSITION_STATS_ACCUMULATORS,
+    CLOSED_WIN_EXPR,
+} from "../../common/utils/position-stats.util.ts";
+import {
+    buildTargetPeriodStatsRows,
+    type RawPeriodSummaryCountRow,
+    type RawTargetPeriodPositionRow,
+    type RawTargetPeriodTradeRow,
+    type TargetAvailablePeriod,
+    type TargetsPeriodStatsQuery,
+    type TargetsPeriodStatsResponse,
+} from "../../common/utils/targets-period-stats.util.ts";
 import { getAuthConfig } from "../../config/env.config.ts";
 import { type PositionDocument, PositionModel } from "../../database/schemas/position.schema.ts";
 import { type TargetDocument, TargetModel } from "../../database/schemas/target.schema.ts";
+import { type TradeDocument, TradeModel } from "../../database/schemas/trade.schema.ts";
 import { EventsGateway } from "../gateway/events.gateway.ts";
 import type { CreateSystemLogInput, LogsService } from "../logs/logs.service.ts";
 
@@ -146,7 +168,10 @@ export class TargetsService {
         private readonly logsService?: Pick<LogsService, "record">,
         @Optional()
         @Inject(TARGETS_ENCRYPTION_OPTIONS)
-        private readonly encryptionOptions?: TargetsEncryptionOptions
+        private readonly encryptionOptions?: TargetsEncryptionOptions,
+        @Optional()
+        @InjectModel(TradeModel.name)
+        private readonly tradeModel?: Model<TradeDocument>
     ) {}
 
     private getEncryptionKey(): Promise<Uint8Array> {
@@ -240,6 +265,180 @@ export class TargetsService {
         return docs.map((doc) =>
             this.mapToTrader(doc, statsMap.get(String(doc.address).toLowerCase()))
         );
+    }
+
+    /**
+     * Agrège les performances (PnL réalisé, W/L, taux de victoire, volume et trades)
+     * par baleine sur une période calendaire (`day`, `week`, `month`, `year`) dans le fuseau demandé.
+     */
+    async getPeriodStats(
+        query: TargetsPeriodStatsQuery,
+        referenceDate: Date = new Date()
+    ): Promise<TargetsPeriodStatsResponse> {
+        const granularity = query.granularity;
+        const timezone = resolveSafeTimeZone(query.tz);
+        const dateFormat = GRANULARITY_DATE_FORMAT[granularity];
+        const currentPeriodKey = formatDateAsPeriodKey(referenceDate, granularity, timezone);
+        const selectedPeriodKey = isValidPeriodKeyForGranularity(query.periodKey, granularity)
+            ? query.periodKey
+            : currentPeriodKey;
+        const dryFilter = buildDryRunFilter(resolveEffectiveDryRun(this.eventsGateway));
+
+        const [posFacetRows, tradeFacetRows] = await Promise.all([
+            this.positionModel.aggregate<{
+                byTarget: RawTargetPeriodPositionRow[];
+                periods: RawPeriodSummaryCountRow[];
+            }>([
+                { $match: { status: "CLOSED", ...dryFilter } },
+                {
+                    $addFields: {
+                        effectiveTsMs: buildTimestampMsExpr("$closedAt", "$updatedAt"),
+                    },
+                },
+                {
+                    $addFields: {
+                        periodKey: {
+                            $dateToString: {
+                                format: dateFormat,
+                                date: { $toDate: "$effectiveTsMs" },
+                                timezone,
+                            },
+                        },
+                    },
+                },
+                {
+                    $facet: {
+                        byTarget: [
+                            { $match: { periodKey: selectedPeriodKey } },
+                            {
+                                $group: {
+                                    _id: { $toLower: "$targetAddress" },
+                                    ...CLOSED_POSITION_STATS_ACCUMULATORS,
+                                },
+                            },
+                        ],
+                        periods: [
+                            {
+                                $group: {
+                                    _id: "$periodKey",
+                                    netPnl: { $sum: { $ifNull: ["$realizedPnlUsdc", 0] } },
+                                    count: { $sum: 1 },
+                                },
+                            },
+                        ],
+                    },
+                },
+            ]),
+            this.tradeModel
+                ? this.tradeModel.aggregate<{
+                      byTarget: RawTargetPeriodTradeRow[];
+                      periods: RawPeriodSummaryCountRow[];
+                  }>([
+                      { $match: { status: "FILLED", ...dryFilter } },
+                      {
+                          $addFields: {
+                              effectiveTsMs: buildTimestampMsExpr("$executedAt", "$executedAt"),
+                          },
+                      },
+                      {
+                          $addFields: {
+                              periodKey: {
+                                  $dateToString: {
+                                      format: dateFormat,
+                                      date: { $toDate: "$effectiveTsMs" },
+                                      timezone,
+                                  },
+                              },
+                          },
+                      },
+                      {
+                          $facet: {
+                              byTarget: [
+                                  { $match: { periodKey: selectedPeriodKey } },
+                                  {
+                                      $group: {
+                                          _id: { $toLower: "$targetAddress" },
+                                          tradesCount: { $sum: 1 },
+                                          volumeUsdc: { $sum: { $ifNull: ["$costUsdc", 0] } },
+                                      },
+                                  },
+                              ],
+                              periods: [
+                                  {
+                                      $group: {
+                                          _id: "$periodKey",
+                                          tradesCount: { $sum: 1 },
+                                      },
+                                  },
+                              ],
+                          },
+                      },
+                  ])
+                : Promise.resolve([]),
+        ]);
+
+        const posFacet = posFacetRows[0] ?? { byTarget: [], periods: [] };
+        const tradeFacet = tradeFacetRows[0] ?? { byTarget: [], periods: [] };
+
+        const { items, totals } = buildTargetPeriodStatsRows(
+            posFacet.byTarget,
+            tradeFacet.byTarget
+        );
+
+        const posPeriodsMap = new Map<string, { netPnlUsdc: number; closedCount: number }>();
+        for (const row of posFacet.periods) {
+            if (!row._id) continue;
+            posPeriodsMap.set(String(row._id), {
+                netPnlUsdc: Math.round(Number(row.netPnl || 0) * 100) / 100,
+                closedCount: Math.max(0, Math.round(Number(row.count || 0))),
+            });
+        }
+
+        const tradePeriodsMap = new Map<string, number>();
+        for (const row of tradeFacet.periods) {
+            if (!row._id) continue;
+            tradePeriodsMap.set(
+                String(row._id),
+                Math.max(0, Math.round(Number(row.tradesCount || 0)))
+            );
+        }
+
+        const allPeriodKeys = new Set<string>([
+            ...posPeriodsMap.keys(),
+            ...tradePeriodsMap.keys(),
+            currentPeriodKey,
+            selectedPeriodKey,
+        ]);
+
+        const availablePeriods: TargetAvailablePeriod[] = Array.from(allPeriodKeys)
+            .sort((a, b) => b.localeCompare(a))
+            .map((key) => {
+                const bucket = formatPeriodBucket(key, granularity);
+                const posInfo = posPeriodsMap.get(key);
+                return {
+                    periodKey: key,
+                    periodLabel: bucket.periodLabel,
+                    startTimestamp: bucket.startTimestamp,
+                    endTimestamp: bucket.endTimestamp,
+                    netPnlUsdc: posInfo?.netPnlUsdc ?? 0,
+                    closedCount: posInfo?.closedCount ?? 0,
+                    tradesCount: tradePeriodsMap.get(key) ?? 0,
+                };
+            });
+
+        const selectedBucket = formatPeriodBucket(selectedPeriodKey, granularity);
+
+        return {
+            granularity,
+            periodKey: selectedPeriodKey,
+            periodLabel: selectedBucket.periodLabel,
+            currentPeriodKey,
+            startTimestamp: selectedBucket.startTimestamp,
+            endTimestamp: selectedBucket.endTimestamp,
+            totals,
+            items,
+            availablePeriods,
+        };
     }
 
     /**
