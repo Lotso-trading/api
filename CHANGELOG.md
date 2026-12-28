@@ -1,3 +1,9 @@
+## [1.3.3](https://github.com/Lotso-trading/api/compare/v1.3.2...v1.3.3) (2026-12-28)
+
+### ⚡ Performance Improvements
+
+* **metrics:** replace Pass 1 scan with Mongo aggregates & lazy marker hydration ([#8](https://github.com/Lotso-trading/api/issues/8)) ([c0612e3](https://github.com/Lotso-trading/api/commit/c0612e312bab80156659bd28c9b978bb19c08661))
+
 ## [1.3.2](https://github.com/Lotso-trading/api/compare/v1.3.1...v1.3.2) (2026-12-28)
 
 ### ⚡ Performance Improvements
