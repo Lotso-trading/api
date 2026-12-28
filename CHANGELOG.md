@@ -1,3 +1,9 @@
+## [1.3.2](https://github.com/Lotso-trading/api/compare/v1.3.1...v1.3.2) (2026-12-28)
+
+### ⚡ Performance Improvements
+
+* **metrics:** skip idle background scans and backoff dirty refreshes ([#7](https://github.com/Lotso-trading/api/issues/7)) ([71d4937](https://github.com/Lotso-trading/api/commit/71d49374d291457c4575509482f8bd1f53a3cf96))
+
 ## [1.3.1](https://github.com/Lotso-trading/api/compare/v1.3.0...v1.3.1) (2026-12-28)
 
 ### 🐛 Bug Fixes
