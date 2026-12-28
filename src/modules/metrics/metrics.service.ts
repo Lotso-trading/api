@@ -1427,10 +1427,10 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
                 ],
                 { allowDiskUse: true }
             ),
-            withOptionalSelect(
-                model.find({ ...dryFilter, botAction: "REPLICATED" }),
-                { _id: 0, detectedTradeId: 1 }
-            )
+            withOptionalSelect(model.find({ ...dryFilter, botAction: "REPLICATED" }), {
+                _id: 0,
+                detectedTradeId: 1,
+            })
                 .lean()
                 .exec(),
             withOptionalSelect(model.find({ ...dryFilter }), { _id: 0, detectedAt: 1 })
@@ -1489,7 +1489,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
             if (id) replicatedDetectedIds.add(id);
         }
 
-        const oldestTs = toMsLocal((oldestDocs[0] as { detectedAt?: unknown } | undefined)?.detectedAt);
+        const oldestTs = toMsLocal(
+            (oldestDocs[0] as { detectedAt?: unknown } | undefined)?.detectedAt
+        );
 
         return {
             earliestEventTs: oldestTs,
@@ -1601,7 +1603,9 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
 
         const [shared, precomputedPass1] = await Promise.all([
             this.loadSharedPerformanceInputs(isDryRun),
-            useAggPass1 ? this.computePrecomputedPass1(model, dryFilter) : Promise.resolve(undefined),
+            useAggPass1
+                ? this.computePrecomputedPass1(model, dryFilter)
+                : Promise.resolve(undefined),
         ]);
         const pass1DoneAt = Date.now();
 
