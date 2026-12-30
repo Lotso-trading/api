@@ -1,3 +1,9 @@
+## [1.4.0](https://github.com/Lotso-trading/api/compare/v1.3.3...v1.4.0) (2026-12-30)
+
+### ✨ Features
+
+* **api:** release develop into main (whale scoring, period stats, telemetry & v2 positions) ([#9](https://github.com/Lotso-trading/api/issues/9)) ([b6c1c6c](https://github.com/Lotso-trading/api/commit/b6c1c6c2d3b2084db4494b6a4f17873d5f3f5c65))
+
 ## [1.3.3](https://github.com/Lotso-trading/api/compare/v1.3.2...v1.3.3) (2026-12-28)
 
 ### ⚡ Performance Improvements
