@@ -8,6 +8,7 @@ import { WhaleTradeModel, WhaleTradeSchema } from "../../database/schemas/whale-
 import { PositionsModule } from "../positions/positions.module.ts";
 import { MetricsController } from "./metrics.controller.ts";
 import { MetricsService } from "./metrics.service.ts";
+import { TelemetryService } from "./telemetry.service.ts";
 
 @Module({
     imports: [
@@ -21,7 +22,7 @@ import { MetricsService } from "./metrics.service.ts";
         PositionsModule,
     ],
     controllers: [MetricsController],
-    providers: [MetricsService],
-    exports: [MetricsService],
+    providers: [MetricsService, TelemetryService],
+    exports: [MetricsService, TelemetryService],
 })
 export class MetricsModule {}

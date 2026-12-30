@@ -1,8 +1,12 @@
-import type {
-    MinTradeBehavior,
-    RiskConfig,
-    SellExitStrategy,
-    SizingMode,
+import {
+    DEFAULT_WHALE_SCORING_CONFIG,
+    type MinTradeBehavior,
+    type OrderExecutionType,
+    type RiskConfig,
+    type SellExitStrategy,
+    type SizeMultiplierTier,
+    type SizingMode,
+    type WhaleScoringConfig,
 } from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
@@ -71,6 +75,9 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
     @Prop({ required: true, default: true })
     allowMarketAccumulation!: boolean;
 
+    @Prop({ required: true, default: true })
+    allowExitsWhilePaused!: boolean;
+
     @Prop({ required: true, default: 0.05 })
     minPrice!: number;
 
@@ -88,6 +95,93 @@ export class ConfigModel implements Omit<RiskConfig, "isBotOnline"> {
 
     @Prop({ required: true, default: true })
     autoRedeemEnabled!: boolean;
+
+    @Prop({ required: true, default: true })
+    hybridClobSellEnabled!: boolean;
+
+    @Prop({ required: true, default: 0.99 })
+    hybridClobSellMinPrice!: number;
+
+    @Prop({ required: true, default: 60 })
+    expiredPositionReleaseMinutes!: number;
+
+    @Prop({ required: true, default: 0 })
+    maxSignalAgeSeconds!: number;
+
+    @Prop({ required: true, default: 0 })
+    maxSpreadPoints!: number;
+
+    @Prop({ required: true, default: 0 })
+    minOrderbookLiquidityPercent!: number;
+
+    @Prop({ required: true, default: 3 })
+    maxConsecutiveTargetFailures!: number;
+
+    @Prop({ required: true, default: 30 })
+    targetFailureCooldownMinutes!: number;
+
+    @Prop({ type: Object, required: true, default: () => ({ ...DEFAULT_WHALE_SCORING_CONFIG }) })
+    whaleScoringConfig!: WhaleScoringConfig;
+
+    @Prop({ required: true, default: 5.0 })
+    adaptiveMinPercent!: number;
+
+    @Prop({ required: true, default: 20.0 })
+    adaptiveMaxPercent!: number;
+
+    @Prop({ required: true, default: 250.0 })
+    adaptiveThresholdUsdc!: number;
+
+    @Prop({ type: [Object], required: true, default: [] })
+    sizeTiers!: SizeMultiplierTier[];
+
+    @Prop({ required: true, default: false })
+    dynamicSizingEnabled!: boolean;
+
+    @Prop({ required: true, default: 0.4 })
+    dynamicMinMultiplier!: number;
+
+    @Prop({ required: true, default: 1.5 })
+    dynamicMaxMultiplier!: number;
+
+    @Prop({ required: true, default: 20 })
+    lossReductionPercent!: number;
+
+    @Prop({ required: true, default: 2 })
+    lossGraceCount!: number;
+
+    @Prop({ required: true, default: 10 })
+    winBoostPercent!: number;
+
+    @Prop({ required: true, default: 3 })
+    winGraceCount!: number;
+
+    @Prop({ required: true, default: 5 })
+    maxWinBoostSteps!: number;
+
+    @Prop({ type: String, required: true, default: "FAK" })
+    orderExecutionType!: OrderExecutionType;
+
+    @Prop({ required: true, default: true })
+    makerPostOnly!: boolean;
+
+    @Prop({ required: true, default: 0 })
+    makerPriceOffsetTicks!: number;
+
+    @Prop({ required: true, default: 30 })
+    makerRestTimeoutSeconds!: number;
+
+    @Prop({ required: true, default: 0 })
+    takeProfitPercent!: number;
+
+    @Prop({ required: true, default: 0 })
+    stopLossPercent!: number;
+
+    @Prop({ required: true, default: 0 })
+    trailingStopPercent!: number;
+
+    @Prop({ required: true, default: 0 })
+    maxHoldHours!: number;
 
     @Prop({ required: true, default: true })
     dryRun!: boolean;

@@ -6,14 +6,31 @@ import {
     PeriodSummaryQuerySchema,
     type PeriodSummaryResponse,
 } from "@lotso-trading/shared";
-import { Controller, Get, Query, Req, Res } from "@nestjs/common";
+import {
+    Body,
+    Controller,
+    Get,
+    Inject,
+    Optional,
+    Post,
+    Query,
+    Req,
+    Res,
+    ServiceUnavailableException,
+} from "@nestjs/common";
 import { z } from "zod";
-import { Public } from "../../common/decorators/auth.decorator.ts";
+import { AllowedRoles, Public } from "../../common/decorators/auth.decorator.ts";
 import type { RequestWithAuth } from "../../common/guards/auth.guard.ts";
 import { ZodValidationPipe } from "../../common/pipes/zod-validation.pipe.ts";
 import { OptionalIsDryRunQuerySchema } from "../positions/dto/positions-query.schema.ts";
 import type { GlobalMetrics, PerformancePoint } from "./metrics.service.ts";
 import { MetricsService } from "./metrics.service.ts";
+import {
+    type TelemetryResponse,
+    TelemetryService,
+    type TelemetrySnapshot,
+    TelemetrySnapshotSchema,
+} from "./telemetry.service.ts";
 
 export const PerformanceHistoryQuerySchema = z.object({
     raw: z.enum(["true", "false"]).optional(),
@@ -39,7 +56,10 @@ function setCacheHeaders(
 
 @Controller("metrics")
 export class MetricsController {
-    constructor(private readonly metricsService: MetricsService) {}
+    constructor(
+        private readonly metricsService: MetricsService,
+        @Optional() @Inject(TelemetryService) private readonly telemetryService?: TelemetryService
+    ) {}
 
     @Public()
     @Get()
@@ -91,5 +111,26 @@ export class MetricsController {
         @Query(new ZodValidationPipe(PeriodSummaryQuerySchema)) query: PeriodSummaryQueryParsed
     ): Promise<PeriodSummaryResponse> {
         return await this.metricsService.getPeriodSummary(query);
+    }
+
+    @AllowedRoles("bot")
+    @Post("telemetry")
+    async recordTelemetry(
+        @Body(new ZodValidationPipe(TelemetrySnapshotSchema)) body: TelemetrySnapshot
+    ): Promise<{ accepted: true; capturedAt: number }> {
+        if (!this.telemetryService) {
+            throw new ServiceUnavailableException("Service de télémétrie indisponible");
+        }
+        await this.telemetryService.recordSnapshot(body);
+        return { accepted: true, capturedAt: body.capturedAt };
+    }
+
+    @Public()
+    @Get("telemetry")
+    async getTelemetry(): Promise<TelemetryResponse> {
+        if (!this.telemetryService) {
+            return { latest: null, history: [] };
+        }
+        return await this.telemetryService.getTelemetry();
     }
 }

@@ -24,6 +24,7 @@ import type { DiscordNotifierService } from "../src/modules/notifications/discor
 import { PositionsService } from "../src/modules/positions/positions.service.ts";
 import { SystemService } from "../src/modules/system/system.service.ts";
 import { TargetsService } from "../src/modules/targets/targets.service.ts";
+import { TradesController } from "../src/modules/trades/trades.controller.ts";
 import { TradesService } from "../src/modules/trades/trades.service.ts";
 import { WhaleTradesService } from "../src/modules/whale-trades/whale-trades.service.ts";
 
@@ -1056,4 +1057,267 @@ Deno.test("TradesService - hasExecutedTrade vérifie l'idempotence Live et reset
     await tradesService.resetSimulation();
     assertEquals(deletedTradeFilters[0], { isDryRun: { $ne: false } });
     assertEquals(deletedPosFilters[0], { isDryRun: { $ne: false } });
+});
+
+function matchesMongoFilter(
+    doc: Record<string, unknown>,
+    filter: Record<string, unknown>
+): boolean {
+    for (const [key, expected] of Object.entries(filter)) {
+        if (key === "$or" && Array.isArray(expected)) {
+            if (
+                !expected.some((clause) =>
+                    matchesMongoFilter(doc, clause as Record<string, unknown>)
+                )
+            ) {
+                return false;
+            }
+            continue;
+        }
+        if (expected && typeof expected === "object" && !Array.isArray(expected)) {
+            const ops = expected as Record<string, unknown>;
+            if ("$in" in ops && Array.isArray(ops.$in)) {
+                if (!ops.$in.includes(doc[key])) return false;
+                continue;
+            }
+            if ("$ne" in ops) {
+                if (doc[key] === ops.$ne) return false;
+                continue;
+            }
+        }
+        if (doc[key] !== expected) {
+            return false;
+        }
+    }
+    return true;
+}
+
+Deno.test("WhaleTradesService, TradesService & TradesController - isole la déduplication multi-baleines sur un même transactionHash", async () => {
+    const savedWhaleDocs: Array<Record<string, unknown>> = [];
+    const savedTradeDocs: Array<Record<string, unknown>> = [];
+
+    class MockWhaleTradeModel {
+        private readonly doc: Record<string, unknown>;
+        constructor(data: Record<string, unknown>) {
+            this.doc = {
+                ...data,
+                targetAddress: String(data.targetAddress).toLowerCase(),
+                ...(data.assetAddress
+                    ? { assetAddress: String(data.assetAddress).toLowerCase() }
+                    : {}),
+                _id: `wt_${savedWhaleDocs.length + 1}`,
+            };
+        }
+        save() {
+            savedWhaleDocs.push(this.doc);
+            return Promise.resolve({ toObject: () => this.doc });
+        }
+        static findOne(filter: Record<string, unknown>) {
+            const match = savedWhaleDocs.find((d) => matchesMongoFilter(d, filter)) ?? null;
+            return {
+                lean: () => ({
+                    exec: () => Promise.resolve(match),
+                }),
+            };
+        }
+    }
+
+    class MockTradeModel {
+        private readonly doc: Record<string, unknown>;
+        constructor(data: Record<string, unknown>) {
+            this.doc = {
+                ...data,
+                targetAddress: String(data.targetAddress).toLowerCase(),
+                ...(data.assetAddress
+                    ? { assetAddress: String(data.assetAddress).toLowerCase() }
+                    : {}),
+                _id: `tr_${savedTradeDocs.length + 1}`,
+            };
+        }
+        save() {
+            savedTradeDocs.push(this.doc);
+            return Promise.resolve({ toObject: () => this.doc });
+        }
+        static findOne(filter: Record<string, unknown>) {
+            const match = savedTradeDocs.find((d) => matchesMongoFilter(d, filter)) ?? null;
+            return {
+                lean: () => ({
+                    exec: () => Promise.resolve(match),
+                }),
+            };
+        }
+        static countDocuments(filter: Record<string, unknown>) {
+            const count = savedTradeDocs.filter((d) => matchesMongoFilter(d, filter)).length;
+            return {
+                exec: () => Promise.resolve(count),
+            };
+        }
+    }
+
+    const mockTargetModel = {
+        findOneAndUpdate: () => Promise.resolve(null),
+    };
+    const mockPositionsService = {
+        recordBuy: () => Promise.resolve(null),
+        recordSell: () => Promise.resolve(null),
+    } as unknown as PositionsService;
+
+    const gateway = new EventsGateway();
+    gateway.setBotDryRun(false);
+    const whaleService = new WhaleTradesService(
+        MockWhaleTradeModel as unknown as Model<WhaleTradeDocument>,
+        gateway
+    );
+    const tradesService = new TradesService(
+        MockTradeModel as unknown as Model<TradeDocument>,
+        mockTargetModel as unknown as Model<TargetDocument>,
+        mockPositionsService,
+        gateway
+    );
+    const tradesController = new TradesController(tradesService);
+
+    const rn1Addr = "0x2005d16a84ceefa912d4e380cd32e7ff827875ea";
+    const f0Addr = "0xf0e9c339e5006231de664d025eee0ec172221a15";
+    const sharedTx = "0xddd70a6e8dae9eb9da08cb16629a058757443853449862ae20deede0ca1ca563";
+    const cid = "0x56c5f19d62034ac066611d5df04632540c8039a09954ab6568f99a034544dd0c";
+    const assetPelicans =
+        "51991181857353131000631792346759342527329856357684984826435122787033046396571";
+    const assetKnicks =
+        "42112985145754355448518103762459185770000254829836557067660456370819126968315";
+
+    await whaleService.recordWhaleTrade({
+        detectedTradeId: `det_${sharedTx}_${rn1Addr}`,
+        targetAddress: rn1Addr,
+        conditionId: cid,
+        assetAddress: assetPelicans,
+        outcomeLabel: "Pelicans",
+        side: "BUY",
+        price: 0.44,
+        sizeShares: 245,
+        sizeUsdc: 107.8,
+        transactionHash: sharedTx,
+        detectedAt: 1797475815000,
+        source: "POLYMARKET_API",
+        isDryRun: false,
+        botAction: "REPLICATED",
+        botCostUsdc: 10,
+        botShares: 22.72,
+        intendedOrderUsdc: 10,
+        intendedShares: 22.72,
+        resolutionStatus: "OPEN",
+    });
+
+    await whaleService.recordWhaleTrade({
+        detectedTradeId: `det_${sharedTx}_${f0Addr}`,
+        targetAddress: f0Addr,
+        conditionId: cid,
+        assetAddress: assetKnicks,
+        outcomeLabel: "Knicks",
+        side: "BUY",
+        price: 0.56,
+        sizeShares: 16531.64,
+        sizeUsdc: 9461.39,
+        transactionHash: sharedTx,
+        detectedAt: 1797475815000,
+        source: "POLYMARKET_API",
+        isDryRun: false,
+        botAction: "REPLICATED",
+        botCostUsdc: 8,
+        botShares: 14.28,
+        intendedOrderUsdc: 8,
+        intendedShares: 14.28,
+        resolutionStatus: "OPEN",
+    });
+
+    assertEquals(
+        savedWhaleDocs.length,
+        2,
+        "Les deux baleines sur un même txHash doivent être enregistrées"
+    );
+
+    // Même baleine, même fill rejoué sous un autre detectedTradeId (ex: RPC vs API) -> dédupliqué
+    await whaleService.recordWhaleTrade({
+        detectedTradeId: `det_rpc_${sharedTx}_${f0Addr}`,
+        targetAddress: f0Addr,
+        conditionId: cid,
+        assetAddress: assetKnicks,
+        outcomeLabel: "Knicks",
+        side: "BUY",
+        price: 0.56,
+        sizeShares: 16531.64,
+        sizeUsdc: 9461.39,
+        transactionHash: sharedTx,
+        detectedAt: 1797475815000,
+        source: "POLYGON_RPC",
+        isDryRun: false,
+        botAction: "REPLICATED",
+        botCostUsdc: 8,
+        botShares: 14.28,
+        intendedOrderUsdc: 8,
+        intendedShares: 14.28,
+        resolutionStatus: "OPEN",
+    });
+    assertEquals(savedWhaleDocs.length, 2);
+
+    // TradesService: enregistrer RN1 puis vérifier que hasExecutedTrade n'ignore PAS 0xF0e9c3
+    await tradesService.recordTrade({
+        id: "live_buy_rn1",
+        detectedTradeId: `det_${sharedTx}_${rn1Addr}`,
+        targetAddress: rn1Addr,
+        conditionId: cid,
+        assetAddress: assetPelicans,
+        outcomeLabel: "Pelicans",
+        side: "BUY",
+        targetPrice: 0.44,
+        executedPrice: 0.44,
+        slippagePercent: 0,
+        shares: 22.72,
+        costUsdc: 10,
+        transactionHash: sharedTx,
+        status: "FILLED",
+        isDryRun: false,
+        executedAt: 1797475816000,
+    });
+
+    const f0ExistsBefore = await tradesController.hasExecutedTrade({
+        detectedTradeId: `det_${sharedTx}_${f0Addr}`,
+        transactionHash: sharedTx,
+        targetAddress: f0Addr,
+        assetAddress: assetKnicks,
+        isDryRun: "false",
+    });
+    assertEquals(f0ExistsBefore.exists, false);
+
+    const rn1Exists = await tradesController.hasExecutedTrade({
+        detectedTradeId: `det_${sharedTx}_${rn1Addr}`,
+        transactionHash: sharedTx,
+        targetAddress: rn1Addr,
+        assetAddress: assetPelicans,
+        isDryRun: "false",
+    });
+    assertEquals(rn1Exists.exists, true);
+
+    await tradesService.recordTrade({
+        id: "live_buy_f0",
+        detectedTradeId: `det_${sharedTx}_${f0Addr}`,
+        targetAddress: f0Addr,
+        conditionId: cid,
+        assetAddress: assetKnicks,
+        outcomeLabel: "Knicks",
+        side: "BUY",
+        targetPrice: 0.56,
+        executedPrice: 0.56,
+        slippagePercent: 0,
+        shares: 14.28,
+        costUsdc: 8,
+        transactionHash: sharedTx,
+        status: "FILLED",
+        isDryRun: false,
+        executedAt: 1797475817000,
+    });
+    assertEquals(
+        savedTradeDocs.length,
+        2,
+        "Les deux trades exécutés sur le même txHash doivent être persistés"
+    );
 });

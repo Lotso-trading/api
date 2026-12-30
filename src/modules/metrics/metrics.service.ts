@@ -3,7 +3,6 @@ import {
     type PerformanceDashboardQueryParsed,
     type PerformanceDashboardResponse,
     type PerformanceWindow,
-    type PeriodGranularity,
     type PeriodSummaryItem,
     type PeriodSummaryQueryParsed,
     type PeriodSummaryResponse,
@@ -42,6 +41,11 @@ import {
     type StreamPass1WhaleTradeDoc,
 } from "../../common/utils/performance-stream-builder.util.ts";
 import {
+    formatPeriodBucket,
+    GRANULARITY_DATE_FORMAT,
+    resolveSafeTimeZone,
+} from "../../common/utils/period-bucket.util.ts";
+import {
     buildTimestampMsExpr,
     CLOSED_POSITION_STATS_ACCUMULATORS,
     formatClosedPositionsTotals,
@@ -78,96 +82,8 @@ export interface GlobalMetrics {
     availableCashUsdc: number;
     totalPortfolioValueUsdc: number;
     activeTargetsCount: number;
-}
-
-const GRANULARITY_DATE_FORMAT: Record<PeriodGranularity, string> = {
-    day: "%Y-%m-%d",
-    week: "%G-W%V",
-    month: "%Y-%m",
-    year: "%Y",
-};
-
-function resolveSafeTimeZone(rawTz?: string): string {
-    const candidate = rawTz?.trim() || "UTC";
-    try {
-        new Intl.DateTimeFormat("fr-FR", { timeZone: candidate });
-        return candidate;
-    } catch {
-        return "UTC";
-    }
-}
-
-function getIsoWeekDateRange(isoYear: number, isoWeek: number): { start: Date; end: Date } {
-    const jan4 = new Date(Date.UTC(isoYear, 0, 4));
-    const jan4Day = jan4.getUTCDay() || 7;
-    const week1Monday = new Date(jan4.getTime() - (jan4Day - 1) * 86_400_000);
-    const start = new Date(week1Monday.getTime() + (isoWeek - 1) * 7 * 86_400_000);
-    const end = new Date(start.getTime() + 6 * 86_400_000 + 86_399_999);
-    return { start, end };
-}
-
-function formatPeriodBucket(
-    periodKey: string,
-    granularity: PeriodGranularity
-): { periodLabel: string; startTimestamp: number; endTimestamp: number } {
-    if (granularity === "day") {
-        const [y, m, d] = periodKey.split("-").map(Number);
-        const start = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1, 0, 0, 0, 0));
-        const end = new Date(Date.UTC(y || 1970, (m || 1) - 1, d || 1, 23, 59, 59, 999));
-        const label = start.toLocaleDateString("fr-FR", {
-            day: "numeric",
-            month: "short",
-            year: "numeric",
-            timeZone: "UTC",
-        });
-        return { periodLabel: label, startTimestamp: start.getTime(), endTimestamp: end.getTime() };
-    }
-
-    if (granularity === "week") {
-        const match = /^(\d{4})-W(\d{2})$/.exec(periodKey);
-        if (match) {
-            const year = Number(match[1]);
-            const week = Number(match[2]);
-            const { start, end } = getIsoWeekDateRange(year, week);
-            const startStr = start.toLocaleDateString("fr-FR", {
-                day: "numeric",
-                month: "short",
-                timeZone: "UTC",
-            });
-            const endStr = end.toLocaleDateString("fr-FR", {
-                day: "numeric",
-                month: "short",
-                timeZone: "UTC",
-            });
-            return {
-                periodLabel: `S${String(week).padStart(2, "0")} ${year} (${startStr} – ${endStr})`,
-                startTimestamp: start.getTime(),
-                endTimestamp: end.getTime(),
-            };
-        }
-    }
-
-    if (granularity === "month") {
-        const [y, m] = periodKey.split("-").map(Number);
-        const start = new Date(Date.UTC(y || 1970, (m || 1) - 1, 1, 0, 0, 0, 0));
-        const end = new Date(Date.UTC(y || 1970, m || 1, 0, 23, 59, 59, 999));
-        const rawLabel = start.toLocaleDateString("fr-FR", {
-            month: "long",
-            year: "numeric",
-            timeZone: "UTC",
-        });
-        const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
-        return { periodLabel: label, startTimestamp: start.getTime(), endTimestamp: end.getTime() };
-    }
-
-    const year = Number(periodKey) || 1970;
-    const start = new Date(Date.UTC(year, 0, 1, 0, 0, 0, 0));
-    const end = new Date(Date.UTC(year, 11, 31, 23, 59, 59, 999));
-    return {
-        periodLabel: String(year),
-        startTimestamp: start.getTime(),
-        endTimestamp: end.getTime(),
-    };
+    consecutiveWins: number;
+    consecutiveLosses: number;
 }
 
 interface PeriodPositionAggRow extends RawClosedStatsDoc {
@@ -1121,6 +1037,7 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
         }
         const currentPositionsValueUsdc = Number(positionStats.totalCurrentValue || 0);
         const totalPortfolioValueUsdc = availableCashUsdc + currentPositionsValueUsdc;
+        const streaks = await this.computeClosedStreaks(dryFilter);
 
         return {
             totalTradedVolumeUsdc: Number(tradeStats.totalVolume || 0),
@@ -1139,7 +1056,89 @@ export class MetricsService implements OnModuleInit, OnModuleDestroy {
             availableCashUsdc,
             totalPortfolioValueUsdc,
             activeTargetsCount,
+            consecutiveWins: streaks.consecutiveWins,
+            consecutiveLosses: streaks.consecutiveLosses,
         };
+    }
+
+    private async computeClosedStreaks(
+        dryFilter: Record<string, unknown>
+    ): Promise<{ consecutiveWins: number; consecutiveLosses: number }> {
+        if (typeof this.positionModel?.find !== "function") {
+            return { consecutiveWins: 0, consecutiveLosses: 0 };
+        }
+        try {
+            const rawQuery = this.positionModel.find({
+                status: "CLOSED",
+                ...dryFilter,
+            });
+            const queryObj = rawQuery as unknown as {
+                sort?: (s: unknown) => unknown;
+                select?: (p: unknown) => unknown;
+                limit?: (n: number) => unknown;
+                lean?: () => { exec?: () => Promise<Array<Record<string, unknown>>> };
+                exec?: () => Promise<Array<Record<string, unknown>>>;
+            };
+            if (typeof queryObj.sort !== "function") {
+                return { consecutiveWins: 0, consecutiveLosses: 0 };
+            }
+            let cursor: unknown = queryObj.sort({ closedAt: -1, updatedAt: -1 });
+            if (
+                cursor &&
+                typeof (cursor as { select?: (p: unknown) => unknown }).select === "function"
+            ) {
+                cursor = (cursor as { select: (p: unknown) => unknown }).select({
+                    closeReason: 1,
+                    realizedPnlUsdc: 1,
+                });
+            }
+            if (
+                cursor &&
+                typeof (cursor as { limit?: (n: number) => unknown }).limit === "function"
+            ) {
+                cursor = (cursor as { limit: (n: number) => unknown }).limit(100);
+            }
+            if (cursor && typeof (cursor as { lean?: () => unknown }).lean === "function") {
+                cursor = (cursor as { lean: () => unknown }).lean();
+            }
+            const docs =
+                cursor &&
+                typeof (cursor as { exec?: () => Promise<Array<Record<string, unknown>>> }).exec ===
+                    "function"
+                    ? await (
+                          cursor as { exec: () => Promise<Array<Record<string, unknown>>> }
+                      ).exec()
+                    : Array.isArray(cursor)
+                      ? (cursor as Array<Record<string, unknown>>)
+                      : [];
+            if (!Array.isArray(docs) || docs.length === 0) {
+                return { consecutiveWins: 0, consecutiveLosses: 0 };
+            }
+
+            let streakKind: "WIN" | "LOSS" | null = null;
+            let count = 0;
+            for (const doc of docs) {
+                const reason = doc.closeReason ? String(doc.closeReason) : "";
+                if (reason === "RESOLVED_CANCELLED") continue;
+                const isWin = reason === "RESOLVED_WIN" || Number(doc.realizedPnlUsdc ?? 0) > 0;
+                const currentKind: "WIN" | "LOSS" = isWin ? "WIN" : "LOSS";
+                if (streakKind === null) {
+                    streakKind = currentKind;
+                    count = 1;
+                } else if (streakKind === currentKind) {
+                    count++;
+                } else {
+                    break;
+                }
+            }
+            return streakKind === "WIN"
+                ? { consecutiveWins: count, consecutiveLosses: 0 }
+                : streakKind === "LOSS"
+                  ? { consecutiveWins: 0, consecutiveLosses: count }
+                  : { consecutiveWins: 0, consecutiveLosses: 0 };
+        } catch {
+            return { consecutiveWins: 0, consecutiveLosses: 0 };
+        }
     }
 
     private canStreamWhaleTrades(isDryRun: boolean): boolean {

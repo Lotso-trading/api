@@ -1,4 +1,10 @@
-import type { RejectionCategory, TradeSide, TradeStatus } from "@lotso-trading/shared";
+import type {
+    OrderExecutionType,
+    PositionCloseReason,
+    RejectionCategory,
+    TradeSide,
+    TradeStatus,
+} from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
 
@@ -98,6 +104,12 @@ export class TradeModel {
 
     @Prop({ required: false })
     intendedShares?: number;
+
+    @Prop({ required: false, type: String })
+    exitReason?: PositionCloseReason;
+
+    @Prop({ required: false, type: String, enum: ["FAK", "FOK", "GTC"] })
+    orderExecutionType?: OrderExecutionType;
 
     @Prop({ required: true, default: false, index: true })
     isDryRun!: boolean;

@@ -74,6 +74,49 @@ Deno.test("tune-semiprod - buildRecommendedConfigPatch finalise les réglages sa
     assertEquals(livePatch.maxOpenPositions, 20);
 });
 
+Deno.test("tune-semiprod - buildRecommendedConfigPatch applique les défauts cohérents Top 8 (Spec §5.3)", () => {
+    const patch = buildRecommendedConfigPatch({
+        forLive: false,
+        openDryRunPositionsCount: 10,
+    });
+
+    assertEquals(patch.allowExitsWhilePaused, true);
+    assertEquals(patch.maxSignalAgeSeconds, 30);
+    assertEquals(patch.maxSpreadPoints, 5);
+    assertEquals(patch.minOrderbookLiquidityPercent, 50);
+    assertEquals(patch.maxConsecutiveTargetFailures, 3);
+    assertEquals(patch.targetFailureCooldownMinutes, 30);
+    assertEquals(patch.whaleScoringConfig, {
+        enabled: true,
+        evaluationIntervalMinutes: 60,
+        lookbackDays: 30,
+        minTrades: 15,
+        minWinRatePercent: 52,
+        minProfitFactor: 1.2,
+        maxDrawdownPercent: 35,
+        minConsistencyPercent: 50,
+        consistencyWindowTrades: 10,
+        maxSingleTradeSharePercent: 50,
+        autoDisableUnderperforming: false,
+    });
+    assertEquals(patch.adaptiveMinPercent, 1);
+    assertEquals(patch.adaptiveMaxPercent, 5);
+    assertEquals(patch.adaptiveThresholdUsdc, 250);
+    assertEquals(patch.dynamicSizingEnabled, false);
+    assertEquals(patch.sizeTiers, []);
+    assertEquals(patch.hybridClobSellEnabled, true);
+    assertEquals(patch.hybridClobSellMinPrice, 0.99);
+    assertEquals(patch.expiredPositionReleaseMinutes, 60);
+    assertEquals(patch.orderExecutionType, "FAK");
+    assertEquals(patch.makerPostOnly, true);
+    assertEquals(patch.makerPriceOffsetTicks, 0);
+    assertEquals(patch.makerRestTimeoutSeconds, 30);
+    assertEquals(patch.takeProfitPercent, 0);
+    assertEquals(patch.stopLossPercent, 0);
+    assertEquals(patch.trailingStopPercent, 0);
+    assertEquals(patch.maxHoldHours, 0);
+});
+
 Deno.test("tune-semiprod - planOrphanPositionFixes gère flip, collision et exclusion si trade LIVE réel", () => {
     const actions = planOrphanPositionFixes({
         orphans: [

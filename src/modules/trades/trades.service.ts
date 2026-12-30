@@ -141,14 +141,21 @@ export class TradesService implements OnModuleInit {
     async hasExecutedTrade(
         detectedTradeId?: string,
         transactionHash?: string,
-        isDryRun?: boolean
+        isDryRun?: boolean,
+        targetAddress?: string,
+        assetAddress?: string
     ): Promise<{ exists: boolean }> {
+        const normalizedTarget = targetAddress?.trim().toLowerCase();
+        const normalizedAsset = assetAddress?.trim().toLowerCase();
         const orClauses: Record<string, unknown>[] = [];
         if (detectedTradeId && detectedTradeId.trim().length > 0) {
             orClauses.push({ detectedTradeId: detectedTradeId.trim() });
         }
         if (transactionHash && transactionHash.trim().length > 0) {
-            orClauses.push({ transactionHash: transactionHash.trim() });
+            orClauses.push({
+                transactionHash: transactionHash.trim(),
+                ...(normalizedAsset ? { assetAddress: normalizedAsset } : {}),
+            });
         }
         if (orClauses.length === 0) {
             return { exists: false };
@@ -159,6 +166,7 @@ export class TradesService implements OnModuleInit {
         const filter: Record<string, unknown> = {
             $or: orClauses,
             status: { $in: ["FILLED", "EXECUTING", "VALIDATED"] },
+            ...(normalizedTarget ? { targetAddress: normalizedTarget } : {}),
             ...buildDryRunFilter(effectiveDryRun),
         };
 
@@ -174,14 +182,28 @@ export class TradesService implements OnModuleInit {
 
     async recordTrade(trade: ExecutedTrade): Promise<ExecutedTrade> {
         const tradeIsDryRun = isDryRunRecord(trade.isDryRun);
-        // Vérification anti-doublon isolée par mode d'exécution
+        const normalizedTarget = trade.targetAddress.toLowerCase();
+        const normalizedAsset = trade.assetAddress?.toLowerCase();
+        // Vérification anti-doublon isolée par mode d'exécution, baleine et issue
         const existing = await this.tradeModel
             .findOne({
                 ...buildDryRunFilter(tradeIsDryRun),
                 $or: [
                     { tradeId: trade.id },
-                    { detectedTradeId: trade.detectedTradeId },
-                    ...(trade.transactionHash ? [{ transactionHash: trade.transactionHash }] : []),
+                    {
+                        detectedTradeId: trade.detectedTradeId,
+                        targetAddress: normalizedTarget,
+                    },
+                    ...(trade.transactionHash
+                        ? [
+                              {
+                                  transactionHash: trade.transactionHash,
+                                  targetAddress: normalizedTarget,
+                                  ...(normalizedAsset ? { assetAddress: normalizedAsset } : {}),
+                                  side: trade.side,
+                              },
+                          ]
+                        : []),
                 ],
             })
             .lean()
@@ -253,6 +275,8 @@ export class TradesService implements OnModuleInit {
             whaleSizeUsdc: trade.whaleSizeUsdc,
             intendedOrderUsdc: trade.intendedOrderUsdc,
             intendedShares: trade.intendedShares,
+            ...(trade.exitReason ? { exitReason: trade.exitReason } : {}),
+            ...(trade.orderExecutionType ? { orderExecutionType: trade.orderExecutionType } : {}),
             isDryRun: tradeIsDryRun,
             executedAt: trade.executedAt,
         });
@@ -381,6 +405,16 @@ export class TradesService implements OnModuleInit {
                 doc.intendedOrderUsdc !== undefined ? Number(doc.intendedOrderUsdc) : undefined,
             intendedShares:
                 doc.intendedShares !== undefined ? Number(doc.intendedShares) : undefined,
+            ...(doc.exitReason
+                ? { exitReason: String(doc.exitReason) as ExecutedTrade["exitReason"] }
+                : {}),
+            ...(doc.orderExecutionType
+                ? {
+                      orderExecutionType: String(
+                          doc.orderExecutionType
+                      ) as ExecutedTrade["orderExecutionType"],
+                  }
+                : {}),
             isDryRun: doc.isDryRun !== false,
             executedAt: Number(doc.executedAt),
         };

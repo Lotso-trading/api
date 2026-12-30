@@ -19,6 +19,8 @@ const ExtendedExecutedTradeSchema = ExecutedTradeSchema.extend({
 export const TradeExistsQuerySchema = z.object({
     detectedTradeId: z.string().trim().min(1).max(200).optional(),
     transactionHash: z.string().trim().min(1).max(128).optional(),
+    targetAddress: z.string().trim().min(1).max(128).optional(),
+    assetAddress: z.string().trim().min(1).max(128).optional(),
     isDryRun: z.enum(["true", "false"]).optional(),
 });
 export type TradeExistsQuery = z.infer<typeof TradeExistsQuerySchema>;
@@ -37,7 +39,9 @@ export class TradesController {
         return await this.tradesService.hasExecutedTrade(
             query.detectedTradeId,
             query.transactionHash,
-            isDryRunFilter
+            isDryRunFilter,
+            query.targetAddress,
+            query.assetAddress
         );
     }
 

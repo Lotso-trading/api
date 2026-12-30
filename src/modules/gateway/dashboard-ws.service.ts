@@ -19,6 +19,7 @@ import {
 } from "@nestjs/common";
 import { z } from "zod";
 import { ParseObjectIdPipe } from "../../common/pipes/parse-object-id.pipe.ts";
+import { TargetsPeriodStatsQuerySchema } from "../../common/utils/targets-period-stats.util.ts";
 import { OfficialWhalePnlQuerySchema } from "../../common/utils/whale-snapshots.util.ts";
 import { BotConfigService } from "../config/config.service.ts";
 import { PerformanceHistoryQuerySchema } from "../metrics/metrics.controller.ts";
@@ -218,6 +219,11 @@ export class DashboardWsService implements OnModuleInit, OnModuleDestroy {
 
         // --- Cibles (Targets / Baleines) ---
         this.eventsGateway.registerRpcHandler("targets:list", () => this.targetsService.findAll());
+
+        this.eventsGateway.registerRpcHandler("targets:period-stats", async (raw) => {
+            const query = TargetsPeriodStatsQuerySchema.parse(raw ?? {});
+            return await this.targetsService.getPeriodStats(query);
+        });
 
         this.eventsGateway.registerRpcHandler(
             "targets:create",

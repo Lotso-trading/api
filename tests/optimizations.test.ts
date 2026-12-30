@@ -1,12 +1,12 @@
 import "reflect-metadata";
 import { assertEquals, assertLess } from "jsr:@std/assert";
+import {
+    AddTargetInputSchema,
+    UpdateRiskConfigInputSchema,
+    UpdateTargetInputSchema,
+} from "@lotso-trading/shared";
 import type { Model } from "mongoose";
 import { PolymarketMetadataService } from "../src/common/services/polymarket-metadata.service.ts";
-import {
-    ExtendedAddTargetInputSchema,
-    ExtendedUpdateRiskConfigInputSchema,
-    ExtendedUpdateTargetInputSchema,
-} from "../src/common/utils/risk-extension.util.ts";
 import type { ConfigDocument } from "../src/database/schemas/config.schema.ts";
 import { type PositionDocument, PositionSchema } from "../src/database/schemas/position.schema.ts";
 import type { TargetDocument } from "../src/database/schemas/target.schema.ts";
@@ -687,44 +687,23 @@ Deno.test("PositionsService - ne convertit pas isDryRun: null en false (mapping 
 });
 
 Deno.test("maxResolutionDays - validation Zod et persistance Config + Targets ($set / $unset)", async () => {
-    // 1. Schémas étendus Zod
-    assertEquals(
-        ExtendedUpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 14 }).success,
-        true
-    );
-    assertEquals(
-        ExtendedUpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 0 }).success,
-        true
-    );
-    assertEquals(
-        ExtendedUpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: -1 }).success,
-        false
-    );
-    assertEquals(
-        ExtendedUpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 1.5 }).success,
-        false
-    );
-    assertEquals(
-        ExtendedUpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 3651 }).success,
-        false
-    );
+    // 1. Schémas natifs @lotso-trading/shared
+    assertEquals(UpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 14 }).success, true);
+    assertEquals(UpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 0 }).success, true);
+    assertEquals(UpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: -1 }).success, false);
+    assertEquals(UpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 1.5 }).success, false);
+    assertEquals(UpdateRiskConfigInputSchema.safeParse({ maxResolutionDays: 3651 }).success, false);
 
     assertEquals(
-        ExtendedAddTargetInputSchema.safeParse({
+        AddTargetInputSchema.safeParse({
             address: "0x018d6c652ca2f1d428a1186faafcf03b537eac8a",
             alias: "GetsOnBase",
             maxResolutionDays: 5,
         }).success,
         true
     );
-    assertEquals(
-        ExtendedUpdateTargetInputSchema.safeParse({ maxResolutionDays: null }).success,
-        true
-    );
-    assertEquals(
-        ExtendedUpdateTargetInputSchema.safeParse({ maxResolutionDays: 4000 }).success,
-        false
-    );
+    assertEquals(UpdateTargetInputSchema.safeParse({ maxResolutionDays: null }).success, true);
+    assertEquals(UpdateTargetInputSchema.safeParse({ maxResolutionDays: 4000 }).success, false);
 
     // 2. Persistance BotConfigService.updateConfig -> maxResolutionDays
     const configDoc: Record<string, unknown> = {

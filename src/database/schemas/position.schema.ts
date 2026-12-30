@@ -1,3 +1,4 @@
+import type { PositionCloseReason } from "@lotso-trading/shared";
 import { Prop, Schema, SchemaFactory } from "@nestjs/mongoose";
 import type { HydratedDocument } from "mongoose";
 
@@ -43,9 +44,20 @@ export class PositionModel {
 
     @Prop({
         required: false,
-        enum: ["RESOLVED_WIN", "RESOLVED_LOSS", "RESOLVED_CANCELLED", "WHALE_SELL", "MANUAL"],
+        type: String,
+        enum: [
+            "RESOLVED_WIN",
+            "RESOLVED_LOSS",
+            "RESOLVED_CANCELLED",
+            "WHALE_SELL",
+            "MANUAL",
+            "TAKE_PROFIT",
+            "STOP_LOSS",
+            "TRAILING_STOP",
+            "MAX_HOLD",
+        ],
     })
-    closeReason?: "RESOLVED_WIN" | "RESOLVED_LOSS" | "RESOLVED_CANCELLED" | "WHALE_SELL" | "MANUAL";
+    closeReason?: PositionCloseReason;
 
     @Prop({ required: false })
     settledPayoutUsdc?: number;
@@ -79,6 +91,12 @@ export class PositionModel {
 
     @Prop({ required: true, default: 0 })
     unrealizedPnlPercent!: number;
+
+    @Prop({ required: false })
+    peakMarketPrice?: number;
+
+    @Prop({ required: false })
+    peakMarketPriceAt?: number;
 
     @Prop({ required: true, lowercase: true, trim: true, index: true })
     targetAddress!: string;
